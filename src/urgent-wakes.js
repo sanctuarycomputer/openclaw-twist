@@ -1,7 +1,8 @@
 // Wakes for Stacksbot's Urgent runner. The plugin's hard limits (the loop breaker, the bot
 // filter) keep acting and alerting on their own; these files only tell the runner what they
 // did, so it adopts the loop breaker's Critical DM as the incident's thread instead of sending a
-// second one, and its judge hears about bot drops.
+// second one. The bot filter writes bots.json for the watcher's signal 3 and no wake: a dropped
+// bot message is not a loop (twist-plugin-402).
 //
 // CONTRACT: stacksbot docs/contracts/urgent.md, version 1.0. Directory
 // $OPENCLAW_STATE_DIR/urgent (no env var: nothing is written).

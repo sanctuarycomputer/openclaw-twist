@@ -80,7 +80,7 @@ A reply that triggers a reply never stops on its own. From 2026-10-02 to 11-10 t
 
 **Urgent wakes (Stacksbot).** The guards keep acting and alerting on their own; they also leave Stacksbot's Urgent runner a note of what they did, so its incident thread is the breaker's own Critical rather than a second DM. Contract: `docs/contracts/urgent.md` 1.0 in the stacksbot repo; the code is `src/urgent-wakes.js`. No `OPENCLAW_STATE_DIR`, nothing is written. Nothing here changes what is posted or to whom.
 - Every loop-breaker trip that sends the Critical appends one wake (`source: "floor"`, `signal: 8`, subject `twist:conv:<id>` or `twist:thread:<id>`) after the post, with `dm_posted: true` and the post's `message_id` when the post went to a conversation (Hugh's DM) and returned a message id, else `dm_posted: false` and `message_id: null`. Its `facts.lever` is `mute-conversation` only when this trip wrote the mute to the file, otherwise `propose`.
-- A dropped bot message appends one wake per sender per 30 minutes (`facts.by: "twist-bot-filter"`), for the judge; nothing is DMed.
+- A dropped bot message appends no wake (0.7.1, stacksbot ticket twist-plugin-402). The drop got no reply and no model turn, so it is the filter working, not a loop; a bot posting into a DM the bot no longer answers (Ada's team notices in a muted DM) used to wake the judge, and Hugh, once per notice. A real bot loop still wakes: the loop breaker on the bot's own turns, and Stacksbot's watcher (signal 3, from `bots.json`) when the bot replies to a bot.
 - Each successful bot lookup replaces `bots.json` with the bot user ids, for the watcher's "is this a person" check.
 
 ### Failure lines

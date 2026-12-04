@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendUrgentWake, MAX_LINE_BYTES, subjectOfPeer, urgentDir, writeBots } from "../src/urgent-wakes.js";
 import { createMuteList } from "../src/mutes.js";
-import { BOT_WAKE_MS, createBotSenders, MISS_REFRESH_MS, USERS_TTL_MS } from "../src/bot-senders.js";
+import { createBotSenders, MISS_REFRESH_MS, USERS_TTL_MS } from "../src/bot-senders.js";
 import { createCriticalNotifier, createLoopBreaker, loopAlertText } from "../src/loop-breaker.js";
 
 // Stacksbot's docs/contracts/urgent.md 1.0 fake, vendored byte for byte from
@@ -410,7 +410,7 @@ test("createCriticalNotifier: the post's id, whether it was a DM, or null after 
   ]);
 });
 
-// ---- The bot filter: bots.json and bot-drop wakes (Task 3) ----
+// ---- The bot filter: bots.json, and no wake for a drop (Task 3; twist-plugin-402) ----
 
 function botSetup({ users = [{ id: 2601, bot: true }, { id: 77, bot: true }, { id: 5 }] } = {}) {
   const dir = tmp();
@@ -442,50 +442,28 @@ test("bot filter: bots.json after a good lookup only", async () => {
   assert.deepEqual(readdirSync(join(s.dir, "urgent")), ["bots.json"]);
 });
 
-test("bot filter: one wake per sender per 30 minutes, each a contract row", () => {
-  assert.equal(BOT_WAKE_MS, 30 * 60_000);
+test("bot filter: a drop writes no wake, for any sender, peer or time; the drop log keeps its rhythm", () => {
   const s = botSetup();
   const drop = (senderId, senderName, peerId = "conv:1349360") => s.bots.noteDropped({ id: `m${s.clock.t}`, peerId, senderId, senderName });
   drop(2601, "Ada");
   drop(77, "Zap");
+  drop(2601, undefined, "thread:5");
   s.clock.t = NOW + 60_000;
-  drop(2601, "Ada", "thread:5"); // the same bot in another peer: still the sender's one wake
-  s.clock.t = NOW + BOT_WAKE_MS - 1;
+  drop(2601, "Ada", "thread:5");
+  s.clock.t = NOW + 30 * 60_000 - 1;
   drop(2601, "Ada");
-  s.clock.t = NOW + BOT_WAKE_MS;
+  s.clock.t = NOW + 30 * 60_000;
   drop(2601, "Ada", "thread:9");
-  const wakes = wakesOf(s.dir);
-  assert.deepEqual(wakes.map((w) => w.id), [
-    `8:twist:conv:1349360:2601:${NOW}`,
-    `8:twist:conv:1349360:77:${NOW}`,
-    `8:twist:thread:9:2601:${NOW + BOT_WAKE_MS}`,
-  ]);
-  for (const w of wakes) {
-    assertContractRow(w);
-    assert.deepEqual([w.source, w.signal], ["floor", 8]);
-    for (const k of ["dm_posted", "message_id", "verdict"]) assert.equal(Object.hasOwn(w, k), false, k);
-  }
-  assert.deepEqual(wakes[0], {
-    id: `8:twist:conv:1349360:2601:${NOW}`,
-    at: new Date(NOW).toISOString(),
-    source: "floor",
-    signal: 8,
-    subject: "twist:conv:1349360",
-    facts: { by: "twist-bot-filter", sender: "2601", sender_name: "Ada" },
-  });
-  assert.equal(wakes[2].subject, "twist:thread:9");
-  assert.equal(wakesOf(s.dir).filter((w) => w.subject === "twist:thread:5").length, 0);
-  // The drop log keeps its own one-minute rhythm, independent of the wakes: Ada's drops at 0,
-  // 1:00 and 29:59.999 are logged, the one 1 ms later is counted into the next line instead.
-  assert.equal(s.logs.filter((l) => /^dropped .* from bot Ada/.test(l)).length, 3);
-});
-
-test("bot filter: sender_name is null when the item has none", () => {
-  const s = botSetup();
-  s.bots.noteDropped({ id: "m1", peerId: "conv:1", senderId: 2601 });
-  const [w] = wakesOf(s.dir);
-  assert.equal(w.facts.sender_name, null);
-  assertContractRow(w);
+  s.clock.t = NOW + 6 * HOUR;
+  drop(2601, "Ada");
+  // The 0.6.0 filter wrote one signal-8 wake per sender per 30 minutes here (four of them):
+  // nothing under urgent/ at all now, since bots.json is only written by a lookup.
+  assert.equal(existsSync(join(s.dir, "urgent")), false);
+  // One drop line per sender per minute: Ada's at 0, 1:00, 29:59.999 and 6:00:00 are logged,
+  // the one at 30:00 (1 ms after a logged line) is counted into the next; Zap's once.
+  assert.equal(s.logs.filter((l) => /^dropped .* from bot Ada/.test(l)).length, 4);
+  assert.equal(s.logs.filter((l) => /^dropped .* from bot Zap/.test(l)).length, 1);
+  assert.ok(s.logs.some((l) => /\(\+1 more since the last line\)$/.test(l)));
 });
 
 test("each wake reads the clock once: its id, time and day file agree under a ticking clock", async () => {
@@ -509,9 +487,60 @@ test("each wake reads the clock once: its id, time and day file agree under a ti
   assert.equal(row.id, `8:twist:conv:1:${Date.parse(row.at)}`);
   assert.equal(opts.nowMs, Date.parse(row.at));
 
+});
+
+// ---- twist-plugin-402: a dropped bot message is the filter working, not a loop ----
+
+// The event (2026-11-30 to 2026-12-03): Ada Bot posted team-membership notices into its DM with
+// the bot, a conversation Spend Guard had already muted, and the bot never replied. Each notice
+// was dropped by the bot filter, and each drop wrote a signal-8 floor wake, so Hugh got an
+// Urgent DM per notice. Replayed here through the real producer, mute list and bot filter with
+// shape-only content: four notices, each more than 30 minutes after the last.
+test("twist-plugin-402: Ada notices in a muted DM with no reply write no wake and queue nothing", async () => {
+  const { createProducer } = await import("../src/producer.js");
+  const { createQueueStore } = await import("../src/queue.js");
+  const { createCursorStore } = await import("../src/state.js");
+  const { ADA_BOT_USER_ID } = await import("../src/bot-senders.js");
   const dir = tmp();
-  const bots = createBotSenders({ client: { getWorkspaceUsers: async () => [] }, log: () => {}, now: tick(NOW), env: { OPENCLAW_STATE_DIR: dir } });
-  bots.noteDropped({ id: "m", peerId: "conv:1", senderId: 2601, senderName: "Ada" });
-  const [w] = wakesOf(dir);
-  assert.equal(w.id, `8:twist:conv:1:2601:${Date.parse(w.at)}`);
+  const env = { OPENCLAW_STATE_DIR: dir };
+  const CONV = 1349360;
+  const SELF = 634870;
+  const mutePath = join(dir, "twist-muted.json");
+  const entry = { kind: "dm", reason: "spend", mutedAt: "2026-11-10T18:02:00Z", until: null, by: "spend-guard" };
+  writeFileSync(mutePath, JSON.stringify({ version: 1, conversations: { [CONV]: entry }, threads: {} }));
+  const clock = { t: Date.parse("2026-11-30T15:00:00Z") };
+  const logs = [];
+  const msgs = [];
+  const client = {
+    getUnreadConversations: async () => [{ conversation_id: CONV }],
+    getUnreadThreads: async () => [],
+    getConversationMessages: async (_id, opts = {}) =>
+      opts.fromObjIndex == null ? msgs.slice(-(opts.limit ?? 30)) : msgs.filter((m) => m.obj_index >= opts.fromObjIndex).slice(0, opts.limit ?? 30),
+    getWorkspaceUsers: async () => [{ id: ADA_BOT_USER_ID, bot: true }, { id: SELF, bot: true }, { id: 427360 }],
+  };
+  const bots = createBotSenders({ client, log: (m) => logs.push(m), now: () => clock.t, env });
+  const mutes = createMuteList({ path: mutePath, log: (m) => logs.push(m), now: () => clock.t });
+  const queue = createQueueStore(join(dir, "queue.json"));
+  const cursors = createCursorStore(join(dir, "cursors.json"));
+  await queue.load();
+  await cursors.load();
+  // The conversation already has history up to obj_index 9, so every notice below is fresh.
+  await cursors.setCursor("conversations", CONV, 9);
+  const producer = createProducer({
+    client, queue, cursors, botUserId: SELF, freshSinceTs: 0, now: () => clock.t, log: (m) => logs.push(m),
+    botSenders: bots, mutes,
+  });
+  const notices = ["2026-11-30T15:00:00Z", "2026-12-01T14:00:00Z", "2026-12-01T16:00:00Z", "2026-12-03T10:00:00Z"];
+  for (const [i, at] of notices.entries()) {
+    clock.t = Date.parse(at);
+    msgs.push({ id: 9000 + i, obj_index: 10 + i, creator: ADA_BOT_USER_ID, creator_name: "Ada Bot", posted_ts: clock.t / 1000, content: "a member was added to the team" });
+    await producer.pollOnce();
+  }
+  // No wake on any day: only bots.json is in the urgent directory.
+  assert.deepEqual(readdirSync(join(dir, "urgent")), ["bots.json"]);
+  for (const day of ["2026-11-30", "2026-12-01", "2026-12-03"]) assert.deepEqual(wakesOf(dir, day), []);
+  // Still dropped, never queued, and the cursor walks past every notice.
+  assert.equal(queue.itemsInState("queued").length, 0);
+  assert.equal(cursors.getCursor("conversations", CONV), 13);
+  assert.equal(logs.filter((l) => /^dropped conv-msg:900\d from bot Ada Bot \(2601\) in conv:1349360/.test(l)).length, 4);
 });
