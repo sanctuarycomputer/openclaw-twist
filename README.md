@@ -289,7 +289,7 @@ mkdir -p node_modules && ln -s "$(npm root -g)/openclaw" node_modules/openclaw
 ## Limitations (v1)
 
 - Single account per workspace.
-- Text only — no inbound/outbound attachments or media.
+- Inbound attachments are not passed to the agent: Stacksbot reads a message's attachments through twist-ai and downloads them with `scripts/twist-attachment.mjs` in the stacksbot repo (PDFs and images). No outbound attachments or media.
 - No streaming (replies post as a whole message).
 - Reactions are status indicators only (not used as triggers).
 - Group **group-mentions** (`twist-group-mention://`) aren't treated as a direct mention.
