@@ -522,3 +522,16 @@ test("threadFallbackAudience: nothing to address → pseudo-group 2 (replied or 
   assert.deepEqual(threadFallbackAudience(undefined, BOT), { recipients: [], groups: [2] });
   assert.deepEqual(threadFallbackAudience({ recipients: "EVERYONE", groups: "x", creator: "nope" }, BOT), { recipients: [], groups: [2] });
 });
+
+test("506: fastAckDecision never puts ⏳ on an empty message; a file-only DM is classified like text", () => {
+  const NOW = 1_785_900_000_000;
+  const SEC = NOW / 1000;
+  const decide = (over) => fastAckDecision(
+    { kind: "conv", content: "", postedTs: SEC - 60, firstSightBacklog: false, ...over },
+    { botUserId: BOT, nowMs: NOW, replayHorizonMs: 24 * 3600 * 1000 },
+  );
+  assert.equal(decide({ attachmentCount: 0 }), "none");
+  assert.equal(decide({ content: " " }), "none");      // no attachmentCount (queued before 506) reads 0 files
+  assert.equal(decide({ attachmentCount: 1 }), "peer-kind");
+  assert.equal(decide({ content: "hi" }), "peer-kind");
+});

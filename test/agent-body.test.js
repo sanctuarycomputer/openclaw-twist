@@ -58,3 +58,9 @@ test("buildInboundBodies: without context every body is the raw message", () => 
   });
   assert.deepEqual(bodies, { Body: "yo", BodyForAgent: "yo", RawBody: "yo", CommandBody: "yo" });
 });
+
+test("506: fileOnlyBody says in fixed words that the message has no text, and how many files", async () => {
+  const { fileOnlyBody } = await import("../src/agent-body.js");
+  assert.equal(fileOnlyBody(1), "[This message has no text, only 1 attached file. Read the attachment as TOOLS.md says before answering.]");
+  assert.equal(fileOnlyBody(3), "[This message has no text, only 3 attached files. Read the attachments as TOOLS.md says before answering.]");
+});

@@ -662,3 +662,62 @@ test("loop breaker: never asked about an item another policy already skips", asy
   await drain(consumer);
   assert.deepEqual(asked, []);
 });
+
+// ------------------------------------------------------------- twist-plugin-506: file-only
+
+// A DM with no text and no file: skipped before the turn, nothing shown (no ⏳, no ✅).
+test("506: an empty message (no text, no file) is skipped as empty, with no turn and no reaction", async () => {
+  const { queue, consumer, calls } = await harness({
+    classifyPeer: async () => "dm",
+    items: [baseItem("conv-msg:1", { content: "", attachmentCount: 0 }), baseItem("conv-msg:2", { content: "  ", peerId: "conv:2" })],
+  });
+  await drain(consumer);
+  assert.deepEqual(calls.turns, []);
+  assert.deepEqual(calls.reacts, []);
+  assert.equal(queue.get("conv-msg:1").reason, "empty");
+  assert.equal(queue.get("conv-msg:2").reason, "empty"); // queued before the deploy: no attachmentCount reads 0 files
+});
+
+test("506: a file-only DM message starts a turn", async () => {
+  const { queue, consumer, calls } = await harness({
+    classifyPeer: async () => "dm",
+    items: [baseItem("conv-msg:1", { content: "", attachmentCount: 1 })],
+  });
+  await drain(consumer);
+  assert.deepEqual(calls.turns, ["conv-msg:1"]);
+  assert.equal(queue.get("conv-msg:1").state, "done");
+});
+
+test("506: syncSkipReason keeps bot-sender, muted, backlog, stale and no-mention ahead of empty", () => {
+  const empty = baseItem("conv-msg:1", { content: "", attachmentCount: 0 });
+  assert.equal(syncSkipReason(empty, T0, BOT), "empty");
+  assert.equal(syncSkipReason(empty, T0, BOT, () => true), "bot-sender");
+  assert.equal(syncSkipReason(empty, T0, BOT, () => false, () => true), "muted");
+  assert.equal(syncSkipReason({ ...empty, firstSightBacklog: true }, T0, BOT), "backlog");
+  assert.equal(syncSkipReason({ ...empty, postedTs: SEC - 25 * 3600 }, T0, BOT), "stale");
+  assert.equal(syncSkipReason({ ...empty, kind: "thread" }, T0, BOT), "no-mention");
+  assert.equal(syncSkipReason({ ...empty, attachmentCount: 2 }, T0, BOT), null);
+  assert.equal(syncSkipReason({ ...empty, content: "hi" }, T0, BOT), null);
+});
+
+test("506: mutes, sender checks and the loop breaker apply to a file-only message as to text", async () => {
+  const fileOnly = (id, over = {}) => baseItem(id, { content: "", attachmentCount: 1, ...over });
+  const muted = await harness({ classifyPeer: async () => "dm", isMuted: (it) => it.peerId === "conv:9", items: [fileOnly("conv-msg:1", { peerId: "conv:9" })] });
+  await drain(muted.consumer);
+  assert.equal(muted.queue.get("conv-msg:1").reason, "muted");
+  assert.deepEqual(muted.calls.turns, []);
+  const bot = await harness({ classifyPeer: async () => "dm", isBotSender: () => true, items: [fileOnly("conv-msg:1")] });
+  await drain(bot.consumer);
+  assert.equal(bot.queue.get("conv-msg:1").reason, "bot-sender");
+  assert.deepEqual(bot.calls.turns, []);
+  const asked = [];
+  const lb = await harness({
+    classifyPeer: async () => "dm",
+    loopBreaker: { admit: async (it) => { asked.push(it.id); return it.id === "conv-msg:1"; } },
+    items: [fileOnly("conv-msg:1"), fileOnly("conv-msg:2", { peerId: "conv:2" })],
+  });
+  await drain(lb.consumer);
+  assert.deepEqual(asked.sort(), ["conv-msg:1", "conv-msg:2"]);
+  assert.deepEqual(lb.calls.turns, ["conv-msg:1"]);
+  assert.equal(lb.queue.get("conv-msg:2").reason, "muted");
+});
