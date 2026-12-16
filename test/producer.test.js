@@ -1093,12 +1093,21 @@ const PASSING = {
   "an HTTP 500": () => { throw http(500); },
   "an HTTP 503": () => { throw http(503); },
   "an HTTP 429": () => { throw http(429); },
+  "an HTTP 400": () => { throw http(400); },
   "a lost connection": () => { throw new TypeError("fetch failed"); },
   "a timeout": () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); },
 };
 const HOUR = 3600_000;
 const WAITING_AT_MOST = 100;
 const RETRIES_PER_POLL = 3;
+
+/** A fetch that never answers, until its signal ends it. The post's own 15 s limit passes in 20 ms; any other
+ *  limit keeps its length. */
+function hang522(t) {
+  const { timeout } = AbortSignal;
+  t.mock.method(AbortSignal, "timeout", (ms) => timeout.call(AbortSignal, ms === 15_000 ? 20 : ms));
+  return (_id, s) => new Promise((_, reject) => s.addEventListener("abort", () => reject(s.reason), { once: true }));
+}
 
 /** Processes over one folder: each `start()` loads both stores from disk, as a boot does. `clock.now` is the time;
  *  `twist.getThread`, when set, answers instead of the fake (it gets the id and the signal). */
@@ -1227,13 +1236,13 @@ test("522: the 24 hours count from the first failure, across a restart", async (
   assert.equal(w.posts.length, tried);
 });
 
-test("522: an opening post whose fetch hangs doesn't hold its comments back, and is tried again", async () => {
+test("522: an opening post whose fetch hangs doesn't hold its comments back, and is tried again", async (t) => {
   const state = threadState(7);
   const w = world522(state);
-  // The cycle's own deadline, far longer than the post's.
+  // The cycle's own deadline, far longer than the post's shortened one.
   const { signal } = composeCycleSignal(new AbortController().signal, { deadlineMs: 2_000 });
-  const p = await w.start({ abortSignal: signal, postTimeoutMs: 20 });
-  w.twist.getThread = (_id, s) => new Promise((_, reject) => s.addEventListener("abort", () => reject(s.reason), { once: true }));
+  const p = await w.start({ abortSignal: signal });
+  w.twist.getThread = hang522(t);
   await p.poll().catch(() => {}); // a poll that runs out of time rejects
   assert.equal(p.queue.has("thread-comment:8007"), true, "the comments don't wait for the post");
   assert.equal(signal.aborted, false, "the poll goes on inside its own deadline");
@@ -1241,6 +1250,110 @@ test("522: an opening post whose fetch hangs doesn't hold its comments back, and
   delete w.twist.getThread;
   await w.pollFor(p, 60_000);
   assert.equal(p.queue.has("thread-post:7"), true);
+});
+
+test("522: a retry that hangs counts as a failed try: the next waits longer, and the 24 hours end it", async (t) => {
+  const state = threadState(7);
+  const w = world522(state);
+  const p = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await p.poll();
+  state.threads = [];
+  w.twist.getThread = hang522(t);
+  w.clock.now += 60_000;
+  await p.poll();
+  w.clock.now += 5_000;
+  await p.poll();
+  assert.deepEqual(w.posts, [7, 7], "not tried again at once");
+  w.clock.now += 24 * HOUR;
+  await p.poll();
+  assert.match(w.logs.at(-1), /TimeoutError.*not tried again: 24 h of tries/);
+  assert.equal(p.queue.pendingPostCount(), 0);
+});
+
+/** The next process lost the cursor write: the thread looks new again, and the fresh line has moved past it. */
+const newAgain = { freshSinceTs: FRESH_TS + 100, wrap: ({ queue, cursors }) => ({ queue, cursors: { ...cursors, isFirstSight: () => true } }) };
+
+test("522: a thread made new again by a lost cursor write keeps its retry as it was, with one try a poll", async () => {
+  const w = world522(threadState(7));
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  w.clock.now += 60_000;
+  const p = await w.start(newAgain);
+  await p.poll();
+  assert.deepEqual(w.posts, [7, 7], "one try in that poll");
+  assert.deepEqual(p.queue.getPendingPost(7), { channelId: 3, freshSinceTs: FRESH_TS, since: NOW_MS, nextAt: NOW_MS + 120_000 });
+  assert.equal(w.logs.length, 1);
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  await p.poll();
+  assert.equal(p.queue.get("thread-post:7").firstSightBacklog, false, "still answered");
+});
+
+test("522: a thread made new again and gone is given up once", async () => {
+  const w = world522(threadState(7));
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  w.twist.getThread = () => { throw http(404); };
+  w.clock.now += 60_000;
+  const p = await w.start(newAgain);
+  await p.poll();
+  assert.deepEqual(w.posts, [7, 7]);
+  assert.equal(w.logs.length, 2);
+  assert.equal(p.queue.pendingPostCount(), 0);
+});
+
+test("522: a failed retry in a later process keeps the fresh line of the first sight", async () => {
+  const state = threadState(7);
+  const w = world522(state);
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  state.threads = [];
+  w.clock.now += 60_000;
+  const p = await w.start({ freshSinceTs: FRESH_TS + 100 });
+  await p.poll();
+  delete w.twist.getThread;
+  w.clock.now += HOUR;
+  await p.poll();
+  assert.equal(p.queue.get("thread-post:7").firstSightBacklog, false);
+});
+
+test("522: retries come after the unread threads", async () => {
+  const state = threadState(7, 8);
+  const [seven, eight] = state.threads;
+  state.threads = [seven];
+  const w = world522(state);
+  const p = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await p.poll();
+  state.threads = [eight];
+  w.posts.length = 0;
+  w.clock.now += 5_000;
+  await p.poll();
+  assert.deepEqual(w.posts, [8, 7]);
+});
+
+test("522: a retry ends when Twist's answer is empty, or the post is a bot's or in a muted thread", async () => {
+  const dropped = [];
+  const drop = { noteDropped: (it) => dropped.push(it.id) };
+  for (const [name, deps, answer] of [
+    ["empty", {}, async () => null],
+    ["a bot's", { botSenders: { ...drop, prime: async () => {}, isBot: () => true } }],
+    ["muted", { mutes: { ...drop, isMuted: () => true } }],
+  ]) {
+    const state = threadState(7);
+    const w = world522(state);
+    w.twist.getThread = PASSING["an HTTP 500"];
+    await (await w.start()).poll();
+    state.threads = [];
+    w.twist.getThread = answer;
+    const p = await w.start(deps);
+    await w.pollFor(p, HOUR, 60_000);
+    assert.deepEqual(w.posts, [7, 7], name);
+    assert.equal(p.queue.has("thread-post:7"), false, name);
+    assert.equal(p.queue.pendingPostCount(), 0, name);
+  }
+  assert.deepEqual(dropped, ["thread-post:7", "thread-post:7"]);
 });
 
 test("522: a retry in the next process queues only the post: what was answered stays answered", async () => {
@@ -1357,9 +1470,12 @@ test("522: an outage can't burst: a few retries a poll, and a bound on how many 
   assert.equal(w.logs.filter((l) => l.endsWith(`(not tried again: ${WAITING_AT_MOST} others are waiting)`)).length, 2);
   for (const id of ids) assert.equal(p.queue.has(`thread-comment:${8000 + id}`), true, `comment of ${id}`);
   state.threads = [];
+  w.clock.now += 5_000;
+  await p.poll();
+  assert.equal(p.queue.pendingPostCount(), WAITING_AT_MOST, "a post already waiting keeps its place when a retry fails");
   delete w.twist.getThread;
   for (let polls = 0; p.queue.pendingPostCount() > 0; polls++) {
-    assert.ok(polls <= Math.ceil(WAITING_AT_MOST / RETRIES_PER_POLL), "every waiting post gets its turn");
+    assert.ok(polls <= Math.ceil(WAITING_AT_MOST / RETRIES_PER_POLL) + 1, "every waiting post gets its turn");
     w.posts.length = 0;
     w.clock.now += 5_000;
     await p.poll();
