@@ -10,7 +10,7 @@ import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "openclaw/plugin-s
 import { getTwistRuntime } from "./runtime.js";
 import { resolveRequireMention } from "./config.js";
 import { contentMentionsBot, cleanTwistMarkup, stripIncompleteTurnFallback, replyAudience } from "./routing.js";
-import { buildInboundBodies } from "./agent-body.js";
+import { buildInboundBodies, fileOnlyBody } from "./agent-body.js";
 import { postToTwist } from "./outbound.js";
 
 const CHANNEL_ID = "twist";
@@ -85,7 +85,7 @@ export async function admissionVerdict({ message, account, cfg }) {
 
 /**
  * @param {object} p
- * @param {object} p.message normalized: {messageId,kind,conversationId,threadId,groupId,peerKind,peerId,isGroup,senderId,senderName,text,timestamp,directMention}
+ * @param {object} p.message normalized: {messageId,kind,conversationId,threadId,groupId,peerKind,peerId,isGroup,senderId,senderName,text,timestamp,directMention,attachmentCount}
  * @param {object} p.account resolved Twist account
  * @param {object} p.cfg     live OpenCLAW config
  * @param {object} p.runtime logger-backed runtime
@@ -102,8 +102,11 @@ export async function admissionVerdict({ message, account, cfg }) {
  */
 export async function handleTwistInbound({ message, account, cfg, runtime, client, statusSink, verdict, onDelivery }) {
   const core = getTwistRuntime();
-  const rawBody = cleanTwistMarkup((message.text ?? "").trim());
-  if (!rawBody) return;
+  const cleaned = cleanTwistMarkup((message.text ?? "").trim());
+  // A message with no text but files still starts a turn (twist-plugin-506): its body is a fixed note.
+  const files = Number.isInteger(message.attachmentCount) && message.attachmentCount > 0 ? message.attachmentCount : 0;
+  if (!cleaned && !files) return;
+  const rawBody = cleaned || fileOnlyBody({ count: files, kind: message.kind, conversationId: message.conversationId, threadId: message.threadId, messageId: message.messageId });
   statusSink?.({ lastInboundAt: message.timestamp });
 
   if (!verdict) verdict = await admissionVerdict({ message, account, cfg });

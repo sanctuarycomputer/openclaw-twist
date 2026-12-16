@@ -767,3 +767,80 @@ test("mute list: a muted conversation and thread are dropped, the cursor advance
   assert.equal(drops.length, 2);
   assert.match(drops[0], /conv-msg:701 in muted conv:9 \(by spend-guard/);
 });
+
+// ------------------------------------------------------------- twist-plugin-506: file-only
+
+const ATTACHMENT_NAME = "Quarterly deck 506.pdf";
+const ATTACHMENT_URL = "https://files.twist.com/as/506/deck.pdf";
+const attachment = { attachment_id: "a1", file_name: ATTACHMENT_NAME, title: ATTACHMENT_NAME, file_size: 10, url: ATTACHMENT_URL, url_type: "file" };
+// Twist puts link previews in `attachments` too, with no file_name or file_size (supervisor's 506 probe).
+const linkPreview = { attachment_id: "p1", title: "A page", description: "d", favicon: "f", image: "i", image_height: 1, image_width: 1, url: "https://example.com/506", url_type: "website" };
+
+test("506: the queue item keeps the attachment count, never a file name or link", async () => {
+  const { queue, producer } = await build({
+    convs: [{ conversation_id: 9 }],
+    convMsgs: { 9: [
+      { id: 501, obj_index: 0, creator: 427360, posted_ts: FRESH_TS + 100, content: "", attachments: [attachment, { ...attachment, attachment_id: "a2" }] },
+      { id: 502, obj_index: 1, creator: 427360, posted_ts: FRESH_TS + 101, content: "hi" },
+      { id: 503, obj_index: 2, creator: 427360, posted_ts: FRESH_TS + 102, content: "", attachments: "not a list" },
+      { id: 504, obj_index: 3, creator: 427360, posted_ts: FRESH_TS + 103, content: "", attachments: [linkPreview] },
+      { id: 505, obj_index: 4, creator: 427360, posted_ts: FRESH_TS + 104, content: "", attachments: [linkPreview, attachment, { file_name: "x.pdf" }, { file_size: 5, url_type: "file" }, { file_name: 7, file_size: 5 }, { file_name: "empty.txt", file_size: 0 }, null] },
+    ] },
+  });
+  await producer.pollOnce();
+  assert.equal(queue.get("conv-msg:501").attachmentCount, 2);
+  assert.equal(queue.get("conv-msg:502").attachmentCount, 0);
+  assert.equal(queue.get("conv-msg:503").attachmentCount, 0);
+  // Only files count: a link preview, a half-formed entry and null do not (a link-only message reads 0).
+  assert.equal(queue.get("conv-msg:504").attachmentCount, 0);
+  // A name that isn't a string doesn't count; a file of 0 bytes does (task-1 T1-1, T1-2).
+  assert.equal(queue.get("conv-msg:505").attachmentCount, 2);
+  const stored = JSON.stringify(queue.get("conv-msg:501"));
+  assert.equal(stored.includes(ATTACHMENT_NAME), false);
+  assert.equal(stored.includes(ATTACHMENT_URL), false);
+});
+
+test("506: thread comments and opening posts keep the attachment count too", async () => {
+  const { queue, producer } = await build({
+    threads: [{ thread_id: 7, channel_id: 3, direct_mention: true }],
+    threadObjs: { 7: { id: 7, title: "t", content: MENTION, creator: 427360, posted_ts: FRESH_TS + 50, attachments: [attachment] } },
+    threadComments: { 7: [{ id: 88, obj_index: 1, creator: 427360, posted_ts: FRESH_TS + 60, content: MENTION, attachments: [attachment] }] },
+  });
+  await producer.pollOnce();
+  assert.equal(queue.get("thread-post:7").attachmentCount, 1);
+  assert.equal(queue.get("thread-comment:88").attachmentCount, 1);
+});
+
+test("506: a file-only message is deduped, and dropped for a bot sender or a muted peer, as text is", async () => {
+  const fileOnly = (id, creator, idx) => ({ id, obj_index: idx, creator, posted_ts: FRESH_TS + 100 + idx, content: "", attachments: [attachment] });
+  const state = {
+    users: [{ id: HUMAN, bot: false }, { id: BOT_USER, bot: true }],
+    convs: [{ conversation_id: 9 }],
+    convMsgs: { 9: [fileOnly(601, BOT_USER, 0), fileOnly(602, HUMAN, 1)] },
+  };
+  const logs = [];
+  const acked = [];
+  const { queue, producer } = await build(state, { logs, botSenders: withBots(state, logs), fastAck: async (it) => acked.push(it.id) });
+  await producer.pollOnce();
+  assert.equal(queue.has("conv-msg:601"), false);
+  assert.equal(queue.has("conv-msg:602"), true);
+  // The same message fetched again from a cursor that never moved (a lost cursors.json, or a
+  // second sweep) is not queued or acked twice: the queue's id is the dedup (spec-1 SP1).
+  const cursors2 = createCursorStore(join(tempDir("twistc506-"), "cursors.json"));
+  await cursors2.load();
+  const again = createProducer({
+    client: fakeClient(state), queue, cursors: cursors2, botUserId: BOT, freshSinceTs: FRESH_TS, now: () => NOW_MS,
+    log: () => {}, fastAck: async (it) => acked.push(it.id), botSenders: withBots(state, logs),
+  });
+  await again.pollOnce();
+  assert.equal(queue.itemsInState("queued").length, 1);
+  assert.deepEqual(acked, ["conv-msg:602"]);
+
+  const dir = tempDir("twistm506-");
+  const path = join(dir, "twist-muted.json");
+  writeFileSync(path, JSON.stringify({ version: 1, conversations: { 9: { kind: "dm", reason: "spend", mutedAt: "2026-11-10T00:00:00Z", until: null, by: "spend-guard" } }, threads: {} }));
+  const mutes = createMuteList({ path, log: () => {}, now: () => NOW_MS });
+  const m = await build({ convs: [{ conversation_id: 9 }], convMsgs: { 9: [fileOnly(701, HUMAN, 0)] } }, { mutes });
+  await m.producer.pollOnce();
+  assert.equal(m.queue.has("conv-msg:701"), false);
+});

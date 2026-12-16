@@ -54,7 +54,7 @@ if (canHook) {
 
 // One admitted DM through handleTwistInbound; returns what dispatchReply received, what was
 // posted to Twist, and what onDelivery heard.
-async function runDm() {
+async function runDm(over = {}) {
   let captured;
   const posts = [];
   const deliveries = [];
@@ -66,7 +66,7 @@ async function runDm() {
     },
   });
   await inbound.handleTwistInbound({
-    message: { kind: "conv", conversationId: 77, peerId: "u1", peerKind: "direct", isGroup: false, text: "hello" },
+    message: { kind: "conv", conversationId: 77, peerId: "u1", peerKind: "direct", isGroup: false, text: "hello", ...over },
     account: { accountId: "default", botUserId: 1 },
     cfg: { session: {} },
     runtime: { log() {}, error() {} },
@@ -93,4 +93,41 @@ test("a DM reply is still posted once, as written", { skip }, async () => {
   await captured.delivery.deliver({ text: "hi there" });
   assert.deepEqual(posts, [[77, "hi there"]]);
   assert.deepEqual(deliveries, [{ delivered: true }]);
+});
+
+// twist-plugin-506: a message that is only files starts a turn; one with nothing does not.
+const FILE_ONLY_2 = "[This message has no text, only 2 attached files (Twist conversation 77, message 501). Read the attachments as TOOLS.md says before answering.]";
+
+test("506: a file-only DM (no text, 2 files) is dispatched with the fixed file-only body", { skip }, async () => {
+  const { captured } = await runDm({ text: "", attachmentCount: 2, messageId: "501" });
+  assert.ok(captured, "dispatchReply was called");
+  const { Body, BodyForAgent, RawBody, CommandBody } = captured.ctxPayload;
+  assert.deepEqual({ Body, BodyForAgent, RawBody, CommandBody }, { Body: FILE_ONLY_2, BodyForAgent: FILE_ONLY_2, RawBody: FILE_ONLY_2, CommandBody: FILE_ONLY_2 });
+});
+
+test("506: a file-only DM with one file gets the singular note", { skip }, async () => {
+  const { captured } = await runDm({ text: "", attachmentCount: 1, messageId: "501" });
+  assert.equal(
+    captured?.ctxPayload.BodyForAgent,
+    "[This message has no text, only 1 attached file (Twist conversation 77, message 501). Read the attachment as TOOLS.md says before answering.]",
+  );
+});
+
+test("506: text that cleans to nothing but a file counts as file-only", { skip }, async () => {
+  const { captured } = await runDm({ text: "  \n ", attachmentCount: 2, messageId: "501" });
+  assert.equal(captured?.ctxPayload.BodyForAgent, FILE_ONLY_2);
+});
+
+test("506: a DM with no text and no file is not dispatched (missing count reads 0)", { skip }, async () => {
+  assert.equal((await runDm({ text: "", attachmentCount: 0 })).captured, undefined);
+  assert.equal((await runDm({ text: "" })).captured, undefined);
+  // Only a positive whole number is a file count (spec-2 SQ3).
+  for (const attachmentCount of ["2", -1, 1.5, true, null]) {
+    assert.equal((await runDm({ text: "", attachmentCount })).captured, undefined, `attachmentCount ${JSON.stringify(attachmentCount)}`);
+  }
+});
+
+test("506: a message with text and a file keeps its text as the body, unchanged", { skip }, async () => {
+  const { captured } = await runDm({ text: "see attached", attachmentCount: 1 });
+  assert.equal(captured.ctxPayload.BodyForAgent, "see attached");
 });

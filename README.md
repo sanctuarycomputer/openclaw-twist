@@ -8,7 +8,7 @@ Built and used in production at [Sanctuary Computer](https://sanctuary.computer)
 
 | Context | Behavior | Session |
 |---|---|---|
-| **1:1 DM** | Replies to every message | Persistent per-DM |
+| **1:1 DM** | Replies to every message with text or a file (one with neither is skipped) | Persistent per-DM |
 | **Group DM** (multi-person) | Replies **only** when the bot is `@mentioned` | Per-conversation |
 | **Channel thread** | Replies **only** when the bot is `@mentioned` | Separate per thread |
 
@@ -24,7 +24,7 @@ Direct messages and group DMs are unaffected — their audience is the conversat
 
 While a turn runs, the triggering message gets an **⏳** reaction, which becomes **✅** on success, or **❌** only once the item has *finally* failed (retries exhausted) — a retryable error just clears the ⏳ and tries again later. This works for thread comments, DMs, and a thread's opening post alike. So you can see at a glance that the bot picked your message up and whether it's settled.
 
-**The ack contract:** ⏳ means *acknowledged*, not *started*. It's added the moment the message is durably enqueued — within one poll interval of you sending it — for every `@mention` and every message in a 1:1 DM, regardless of how much unprocessed history sits in front of it. Nothing the bot won't answer is acknowledged: first-sight backlog and anything already past the 24h replay horizon get no ⏳, so coming back from an outage never showers a stale container in reactions. ✅ means *answered*. (Previously the ⏳ waited for the consumer to claim the item, so a mention behind a backlog of unanswerable comments could sit silent for minutes.) If the message turns out not to be answerable after all — admission denied, or past the replay horizon — the ⏳ is removed when the item is recorded `skipped`, so an acknowledged message never hangs there forever.
+**The ack contract:** ⏳ means *acknowledged*, not *started*. It's added the moment the message is durably enqueued — within one poll interval of you sending it — for every `@mention` and every message in a 1:1 DM that has text or at least one attached file, regardless of how much unprocessed history sits in front of it; a message with neither gets none and is skipped. Nothing the bot won't answer is acknowledged: first-sight backlog and anything already past the 24h replay horizon get no ⏳, so coming back from an outage never showers a stale container in reactions. ✅ means *answered*. (Previously the ⏳ waited for the consumer to claim the item, so a mention behind a backlog of unanswerable comments could sit silent for minutes.) If the message turns out not to be answerable after all — admission denied, or past the replay horizon — the ⏳ is removed when the item is recorded `skipped`, so an acknowledged message never hangs there forever.
 
 The agent receives full Twist context, not just the bare mention: the **thread title**, **channel name**, and a **transcript** of the surrounding discussion (Twist `[Name](twist-mention://id)` markup is cleaned to readable `@Name`).
 
@@ -51,6 +51,7 @@ Skip reasons (all logged, none silent):
 | `gone` | The trigger no longer exists on Twist (deleted message, permanent 4xx). Non-retryable. |
 | `bot-sender` | The sender is a Twist bot account. Normally dropped by the producer before it is queued; this catches items queued before that guard. Summarized in one log line per drain, and no ⏳ cleanup. |
 | `muted` | The conversation or thread is in the [mute list](#loop-guards): queued before the mute landed, or the turn that tripped the loop breaker. Summarized in one log line per peer per drain, and no ⏳ cleanup. |
+| `empty` | No text and no attached file (a link preview is not a file). Nothing is shown: no ⏳, no ✅. An empty 1:1 DM message queued before this rule existed had a ⏳, which the skip removes. |
 
 **Retries:** a failed turn rides a backoff ladder — 30s, 2m, 10m, 1h, 1h — up to 6 attempts. The ⏳ stays on the message across the whole ladder (the item is still going to be answered); it's only cleared when the outcome is final. A turn that delivered **nothing** counts as a failure, not an answer, and goes back on the ladder: that covers a turn whose only output was OpenCLAW's `incomplete_turn` placeholder ("⚠️ Agent couldn't generate a response…", which is never posted) and a turn whose only reply threw on the way to Twist. Otherwise a transient flake silently consumes the request. When the placeholder *trails real content* (OpenCLAW appends it to tool-presentation output), only the placeholder line is stripped — the real content ships and the turn counts as answered, because retrying it would post that content twice. Once retries are exhausted the item goes `failed` **loudly**: a ❌ reaction, an in-place reply telling the sender it hit an error, and an alert to the ops thread. Nobody is left wondering if they were ignored.
 
@@ -289,7 +290,7 @@ mkdir -p node_modules && ln -s "$(npm root -g)/openclaw" node_modules/openclaw
 ## Limitations (v1)
 
 - Single account per workspace.
-- Inbound attachments are not passed to the agent: Stacksbot reads a message's attachments through twist-ai and downloads them with `scripts/twist-attachment.mjs` in the stacksbot repo (PDFs and images). No outbound attachments or media.
+- Inbound attachments are not passed to the agent: Stacksbot reads a message's attachments through twist-ai and downloads them with `scripts/twist-attachment.mjs` in the stacksbot repo (PDFs and images). In a 1:1 DM a message that is only files (no text) still starts a turn (in a group DM or thread it needs an `@mention` like any other): the agent reads a fixed note saying it has no text, how many files are attached, and which Twist conversation or thread and message they are on, never a file name or link. No outbound attachments or media.
 - No streaming (replies post as a whole message).
 - Reactions are status indicators only (not used as triggers).
 - Group **group-mentions** (`twist-group-mention://`) aren't treated as a direct mention.

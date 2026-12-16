@@ -38,14 +38,14 @@ function baseItem(id, over = {}) {
     firstSightBacklog: false, state: "queued", attempts: 0, nextAttemptAt: 0, enqueuedAt: T0, ...over,
   };
 }
-async function harness({ items = [], clock = { t: T0 }, runTurn, probe, classifyPeer, admission, queue: sharedQueue, inFlight, calls: sharedCalls, isBotSender, isMuted, loopBreaker } = {}) {
+async function harness({ items = [], clock = { t: T0 }, runTurn, probe, classifyPeer, admission, queue: sharedQueue, inFlight, calls: sharedCalls, isBotSender, isMuted, loopBreaker, log } = {}) {
   const dir = tempDir("twistc-");
   const queue = sharedQueue ?? createQueueStore(join(dir, "queue.json"));
   if (!sharedQueue) await queue.load();
   await queue.enqueueAll(items, clock.t);
   const calls = sharedCalls ?? { turns: [], reacts: [], alerts: [], replies: [] };
   const consumer = createConsumer({
-    queue, botUserId: BOT, now: () => clock.t, log: () => {},
+    queue, botUserId: BOT, now: () => clock.t, log: log ?? (() => {}),
     ...(inFlight ? { inFlight } : {}),
     ...(isBotSender ? { isBotSender } : {}),
     ...(isMuted ? { isMuted } : {}),
@@ -661,4 +661,93 @@ test("loop breaker: never asked about an item another policy already skips", asy
   });
   await drain(consumer);
   assert.deepEqual(asked, []);
+});
+
+// ------------------------------------------------------------- twist-plugin-506: file-only
+
+// A DM with no text and no file: skipped before the turn, nothing shown (no ⏳, no ✅).
+test("506: an empty message (no text, no file) is skipped as empty, with no turn and no reaction", async () => {
+  const { queue, consumer, calls } = await harness({
+    classifyPeer: async () => "dm",
+    items: [baseItem("conv-msg:1", { content: "", attachmentCount: 0 }), baseItem("conv-msg:2", { content: "  ", peerId: "conv:2" })],
+  });
+  await drain(consumer);
+  assert.deepEqual(calls.turns, []);
+  assert.equal(queue.get("conv-msg:1").reason, "empty");
+  assert.equal(queue.get("conv-msg:2").reason, "empty"); // queued before the deploy: no attachmentCount reads 0 files
+  // Nothing shows either as answered. One queued before 506 was fast-acked under the old rule
+  // (a 1:1 DM got ⏳ whatever its text), so its ⏳ is removed; one queued after never had one.
+  assert.deepEqual(calls.reacts, [["conv-msg:2", "remove", "⏳"]]);
+});
+
+// Only a 1:1 DM was acked under the old rule; an empty thread item from before 506 never had a ⏳ (spec-2 SQ4).
+test("506: an empty thread item queued before 506 is skipped with no reaction", async () => {
+  const { queue, consumer, calls } = await harness({
+    items: [
+      baseItem("thread-comment:1", { kind: "thread", peerId: "thread:7", threadId: 7, content: "" }),
+      // A thread's opening post too (task-3 T3-2): only a 1:1 DM was acked under the old rule.
+      baseItem("thread-post:8", { kind: "thread-post", peerId: "thread:8", threadId: 8, content: "" }),
+    ],
+  });
+  await drain(consumer);
+  assert.equal(queue.get("thread-comment:1").reason, "no-mention");
+  assert.equal(queue.get("thread-post:8").reason, "no-mention");
+  assert.deepEqual(calls.reacts, []);
+});
+
+test("506: an empty skip is logged like every skip", async () => {
+  const lines = [];
+  const { consumer } = await harness({
+    classifyPeer: async () => "dm",
+    log: (m) => lines.push(m),
+    items: [baseItem("conv-msg:1", { content: "", attachmentCount: 0 })],
+  });
+  await drain(consumer);
+  assert.ok(lines.includes("skip conv-msg:1 (conv:1): empty"), lines.join("\n"));
+});
+
+test("506: a file-only DM message starts a turn", async () => {
+  const { queue, consumer, calls } = await harness({
+    classifyPeer: async () => "dm",
+    items: [baseItem("conv-msg:1", { content: "", attachmentCount: 1 })],
+  });
+  await drain(consumer);
+  assert.deepEqual(calls.turns, ["conv-msg:1"]);
+  assert.equal(queue.get("conv-msg:1").state, "done");
+});
+
+test("506: syncSkipReason keeps bot-sender, muted, backlog, stale and no-mention ahead of empty", () => {
+  const empty = baseItem("conv-msg:1", { content: "", attachmentCount: 0 });
+  assert.equal(syncSkipReason(empty, T0, BOT), "empty");
+  assert.equal(syncSkipReason(empty, T0, BOT, () => true), "bot-sender");
+  assert.equal(syncSkipReason(empty, T0, BOT, () => false, () => true), "muted");
+  assert.equal(syncSkipReason({ ...empty, firstSightBacklog: true }, T0, BOT), "backlog");
+  assert.equal(syncSkipReason({ ...empty, postedTs: SEC - 25 * 3600 }, T0, BOT), "stale");
+  assert.equal(syncSkipReason({ ...empty, kind: "thread" }, T0, BOT), "no-mention");
+  assert.equal(syncSkipReason({ ...empty, attachmentCount: 2 }, T0, BOT), null);
+  // Only a positive whole number is a file count (spec-2 SQ3).
+  for (const attachmentCount of ["2", -1, 1.5, true]) assert.equal(syncSkipReason({ ...empty, attachmentCount }, T0, BOT), "empty");
+  assert.equal(syncSkipReason({ ...empty, content: "hi" }, T0, BOT), null);
+});
+
+test("506: mutes, sender checks and the loop breaker apply to a file-only message as to text", async () => {
+  const fileOnly = (id, over = {}) => baseItem(id, { content: "", attachmentCount: 1, ...over });
+  const muted = await harness({ classifyPeer: async () => "dm", isMuted: (it) => it.peerId === "conv:9", items: [fileOnly("conv-msg:1", { peerId: "conv:9" })] });
+  await drain(muted.consumer);
+  assert.equal(muted.queue.get("conv-msg:1").reason, "muted");
+  assert.deepEqual(muted.calls.turns, []);
+  const bot = await harness({ classifyPeer: async () => "dm", isBotSender: () => true, items: [fileOnly("conv-msg:1")] });
+  await drain(bot.consumer);
+  assert.equal(bot.queue.get("conv-msg:1").reason, "bot-sender");
+  assert.deepEqual(bot.calls.turns, []);
+  const asked = [];
+  const lb = await harness({
+    classifyPeer: async () => "dm",
+    loopBreaker: { admit: async (it) => { asked.push(it.id); return it.id === "conv-msg:1"; } },
+    items: [fileOnly("conv-msg:1"), fileOnly("conv-msg:2", { peerId: "conv:2" })],
+  });
+  await drain(lb.consumer);
+  assert.deepEqual(asked.sort(), ["conv-msg:1", "conv-msg:2"]);
+  assert.deepEqual(lb.calls.turns, ["conv-msg:1"]);
+  assert.equal(lb.queue.get("conv-msg:2").reason, "muted");
 });

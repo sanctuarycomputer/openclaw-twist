@@ -231,6 +231,7 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
       // Both halves: a default-audience comment carries its audience in `groups`.
       recipients: item.recipients ?? null,
       groups: item.groups ?? null,
+      attachmentCount: item.attachmentCount,
       text: item.content,
       timestamp: item.postedTs ? item.postedTs * 1000 : Date.now(),
       directMention: contentMentionsBot(item.content, botUserId),
@@ -322,8 +323,8 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
    * cadence). The product contract is ⏳ within ~5s of the mention, so it moves here.
    *
    * Only messages the bot would actually answer get one — an ack we don't honor is worse
-   * than none: any container where the bot is @mentioned, plus EVERY message in a 1:1 DM
-   * (DMs need no mention). A group DM message without a mention gets nothing.
+   * than none: any container where the bot is @mentioned, plus every message in a 1:1 DM
+   * that has text or a file (DMs need no mention; an empty one is skipped, twist-plugin-506). A group DM message without a mention gets nothing.
    *
    * The replay horizon is re-checked HERE, not just at claim time. Paging forward from a
    * stale cursor after a long outage can enqueue hundreds of items the consumer will
