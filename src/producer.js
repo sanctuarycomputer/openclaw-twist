@@ -349,7 +349,7 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
     },
 
     /**
-     * Sweep everything Twist reports unread. Once the signal fires, no further call starts and
+     * Sweep everything Twist reports unread. Once the signal fires, no further sweep or list starts and
      * the poll logs ONE line with the sweeps it left (the cut-off one included), not one per
      * container. No cursor has moved past an unqueued message, so the next poll or process
      * picks the rest up.

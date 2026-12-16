@@ -1029,13 +1029,31 @@ test("508: a real opening-post or mark-read failure keeps its own line, also as 
   assert.deepEqual(plain.logs, [post, mark]);
   const late = await poll508(threadState(7), { failOn: ["markThreadRead 7"], abortOn: (c) => c === "markThreadRead 7" });
   assert.deepEqual(late.logs, [mark, `${SHUTDOWN}0 thread sweeps left`]);
+  const latePost = await poll508(threadState(7), { failOn: ["getThread 7"], abortOn: (c) => c === "getThread 7" });
+  assert.deepEqual(latePost.logs, [post, `${SHUTDOWN}0 thread sweeps left`]);
+});
+
+test("508: a signal that fires as the last conversation finishes reads no thread list; a real fast-ack failure then keeps its line", async () => {
+  const stop = `${SHUTDOWN}0 conversation sweeps left, unread threads not read`;
+  const quiet = await poll508(convState(1), { fastAck: async (_item, _signal, controller) => controller.abort() });
+  assert.equal(quiet.calls.at(-1), "getConversationMessages 1");
+  assert.deepEqual(quiet.logs, [stop]);
+  const failed = await poll508(convState(1), {
+    fastAck: async (_item, _signal, controller) => {
+      controller.abort();
+      throw new Error("HTTP 500");
+    },
+  });
+  assert.deepEqual(failed.logs, ["fast-ack failed for conv-msg:5001: Error: HTTP 500", stop]);
 });
 
 test("508: a list that fails for another reason still rejects the poll, unlogged here, as before", async () => {
   for (const call of ["getUnreadConversations", "getUnreadThreads"]) {
-    const r = await poll508(convState(1), { failOn: [call] });
-    assert.match(String(r.error), /HTTP 500/, call);
-    assert.deepEqual(r.logs, [], call);
+    for (const abortOn of [undefined, (c) => c === call]) {
+      const r = await poll508(convState(1), { failOn: [call], abortOn });
+      assert.match(String(r.error), /HTTP 500/, call);
+      assert.deepEqual(r.logs, [], call);
+    }
   }
 });
 
