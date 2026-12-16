@@ -784,7 +784,7 @@ test("506: the queue item keeps the attachment count, never a file name or link"
       { id: 502, obj_index: 1, creator: 427360, posted_ts: FRESH_TS + 101, content: "hi" },
       { id: 503, obj_index: 2, creator: 427360, posted_ts: FRESH_TS + 102, content: "", attachments: "not a list" },
       { id: 504, obj_index: 3, creator: 427360, posted_ts: FRESH_TS + 103, content: "", attachments: [linkPreview] },
-      { id: 505, obj_index: 4, creator: 427360, posted_ts: FRESH_TS + 104, content: "", attachments: [linkPreview, attachment, { file_name: "x.pdf" }, { file_size: 5, url_type: "file" }, null] },
+      { id: 505, obj_index: 4, creator: 427360, posted_ts: FRESH_TS + 104, content: "", attachments: [linkPreview, attachment, { file_name: "x.pdf" }, { file_size: 5, url_type: "file" }, { file_name: 7, file_size: 5 }, { file_name: "empty.txt", file_size: 0 }, null] },
     ] },
   });
   await producer.pollOnce();
@@ -793,7 +793,8 @@ test("506: the queue item keeps the attachment count, never a file name or link"
   assert.equal(queue.get("conv-msg:503").attachmentCount, 0);
   // Only files count: a link preview, a half-formed entry and null do not (a link-only message reads 0).
   assert.equal(queue.get("conv-msg:504").attachmentCount, 0);
-  assert.equal(queue.get("conv-msg:505").attachmentCount, 1);
+  // A name that isn't a string doesn't count; a file of 0 bytes does (task-1 T1-1, T1-2).
+  assert.equal(queue.get("conv-msg:505").attachmentCount, 2);
   const stored = JSON.stringify(queue.get("conv-msg:501"));
   assert.equal(stored.includes(ATTACHMENT_NAME), false);
   assert.equal(stored.includes(ATTACHMENT_URL), false);
