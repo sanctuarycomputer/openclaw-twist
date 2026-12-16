@@ -965,6 +965,7 @@ test("508: a new thread cut off while its opening post is fetched is not marked 
 
 test("508: a mark-read cut off adds no line of its own, and that thread's messages are already queued", async () => {
   const cut = await poll508(threadState(7, 8), { abortOn: (c) => c === "markThreadRead 7" });
+  assert.equal(cut.calls.at(-1), "markThreadRead 7");
   assert.deepEqual(cut.logs, [`${SHUTDOWN}1 thread sweep left`]);
   assert.equal(cut.cursors.getCursor("threads", 7), 1);
   assert.equal(cut.queue.has("thread-comment:8007"), true);
@@ -995,9 +996,11 @@ test("508: a sweep that fails for another reason is logged by itself and the res
 test("508: a real failure that lands as the signal fires keeps its own line beside the stop line", async () => {
   const c = "getConversationMessages 1";
   const conv = await poll508(convState(1, 2, 3), { abortOn: (x) => x === c, failOn: [c] });
+  assert.equal(conv.calls.at(-1), c, "no call starts after the signal");
   assert.deepEqual(conv.logs, ["conv sweep 1 failed: Error: HTTP 500", `${SHUTDOWN}2 conversation sweeps left, unread threads not read`]);
   const t = "getThreadComments 7";
   const thread = await poll508(threadState(7, 8), { abortOn: (x) => x === t, failOn: [t] });
+  assert.equal(thread.calls.at(-1), t, "no call starts after the signal");
   assert.deepEqual(thread.logs, ["thread sweep 7 failed: Error: HTTP 500", `${SHUTDOWN}1 thread sweep left`]);
 });
 
