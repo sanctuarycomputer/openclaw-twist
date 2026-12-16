@@ -33,6 +33,10 @@ const fileCount = (attachments) => (Array.isArray(attachments) ? attachments.fil
  *   enqueued or acked, with the cursor still moving over them. Omitted = nothing is muted.
  */
 export function createProducer({ client, queue, cursors, botUserId, freshSinceTs, now, log, abortSignal, fastAck = async () => {}, botSenders, mutes }) {
+  // True when `err` is the poll's own signal ending a call (fetch rejects with the signal's
+  // reason), not a failure that happened to land after the signal fired.
+  const isCutOff = (err) => abortSignal?.aborted === true && err === abortSignal.reason;
+
   const isBacklog = (firstSight, postedTs) => firstSight && !(typeof postedTs === "number" && postedTs >= freshSinceTs);
 
   /**
@@ -89,7 +93,8 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
         // makes, and without a signal it cannot be cancelled by the per-sweep deadline.
         await fastAck(item, abortSignal);
       } catch (err) {
-        log(`fast-ack failed for ${item.id}: ${String(err)}`);
+        // Cut off: the message is queued; pollOnce logs the stop.
+        if (!isCutOff(err)) log(`fast-ack failed for ${item.id}: ${String(err)}`);
       }
     }
   }
@@ -205,6 +210,9 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
             items.push(toItem({ raw: { ...post, id: post.id, obj_index: 0 }, kind: "thread-post", peerId: `thread:${threadId}`, threadId, channelId: t.channel_id, firstSight }));
           }
         } catch (err) {
+          // Going on would set the cursor, and a thread with a cursor never gets its opening
+          // post fetched again: the post would be lost.
+          if (isCutOff(err)) throw err;
           log(`thread post fetch failed ${threadId}: ${String(err)}`);
         }
       }
@@ -220,7 +228,10 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
       });
     }
     if (Number.isFinite(nextCursor) && nextCursor >= 0) {
-      try { await client.markThreadRead(threadId, nextCursor, abortSignal); } catch (err) { log(`markThreadRead ${threadId} failed: ${String(err)}`); }
+      try { await client.markThreadRead(threadId, nextCursor, abortSignal); } catch (err) {
+        // Cut off: the messages are queued and the next poll marks it read; pollOnce logs the stop.
+        if (!isCutOff(err)) log(`markThreadRead ${threadId} failed: ${String(err)}`);
+      }
     }
   }
 
@@ -243,6 +254,32 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
       log(`sweepContainer: thread ${threadId} metadata fetch failed: ${String(err)}`);
       return { thread_id: threadId };
     }
+  }
+
+  const NOTHING_READ = "unread conversations and threads not read";
+  const sweepsLeft = (n, kind) => `${n} ${kind} sweep${n === 1 ? "" : "s"} left`;
+
+  /** Sweep `list` in order until the signal fires; a sweep that fails is logged and the rest go on.
+   *  @returns {Promise<number>} how many sweeps were cut off or never started */
+  async function sweepEach(list, sweep, logFailure) {
+    for (const [i, container] of list.entries()) {
+      if (abortSignal?.aborted) return list.length - i;
+      try {
+        await sweep(container);
+      } catch (err) {
+        if (isCutOff(err)) return list.length - i;
+        logFailure(container, err);
+      }
+    }
+    return 0;
+  }
+
+  /** The one line of a poll its signal ended. */
+  function stopPoll(left) {
+    const { reason } = abortSignal;
+    const outOfTime = reason?.name === "TimeoutError";
+    log(`poll stopped${outOfTime ? ", it timed out" : " by shutdown"} (${String(reason)}): ${left}`);
+    if (outOfTime) throw reason;
   }
 
   return {
@@ -311,15 +348,36 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
       throw new Error(`sweepContainer: unknown container kind ${JSON.stringify(kind)}`);
     },
 
+    /**
+     * Sweep everything Twist reports unread. Once the signal fires, no further sweep or list starts and
+     * the poll logs ONE line with the sweeps it left (the cut-off one included), not one per
+     * container. No cursor has moved past an unqueued message, so the next poll or process
+     * picks the rest up.
+     * Out of time (the cycle deadline) also rejects, so an abandoned cycle does not go on to
+     * claim work; a shutdown resolves, and the monitor is already stopped.
+     */
     async pollOnce() {
-      const convs = await client.getUnreadConversations(abortSignal);
-      for (const c of convs) {
-        try { await sweepConversation(c); } catch (err) { log(`conv sweep ${c.conversation_id} failed: ${String(err)}`); }
+      if (abortSignal?.aborted) return stopPoll(NOTHING_READ);
+      let convs;
+      try {
+        convs = await client.getUnreadConversations(abortSignal);
+      } catch (err) {
+        if (isCutOff(err)) return stopPoll(NOTHING_READ);
+        throw err;
       }
-      const threads = (await client.getUnreadThreads(abortSignal)).filter((t) => t.direct_mention);
-      for (const t of threads) {
-        try { await sweepThread(t); } catch (err) { log(`thread sweep ${t.thread_id} failed: ${String(err)}`); }
+      const convsLeft = await sweepEach(convs, sweepConversation, (c, err) => log(`conv sweep ${c.conversation_id} failed: ${String(err)}`));
+      const threadsUnread = `${sweepsLeft(convsLeft, "conversation")}, unread threads not read`;
+      if (abortSignal?.aborted) return stopPoll(threadsUnread);
+      let unread;
+      try {
+        unread = await client.getUnreadThreads(abortSignal);
+      } catch (err) {
+        if (isCutOff(err)) return stopPoll(threadsUnread);
+        throw err;
       }
+      const threads = unread.filter((t) => t.direct_mention);
+      const threadsLeft = await sweepEach(threads, sweepThread, (t, err) => log(`thread sweep ${t.thread_id} failed: ${String(err)}`));
+      if (abortSignal?.aborted) stopPoll(sweepsLeft(threadsLeft, "thread"));
     },
   };
 }
