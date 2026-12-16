@@ -8,6 +8,7 @@ import { createCursorStore } from "../src/state.js";
 import { createProducer, MAX_PAGES_PER_POLL } from "../src/producer.js";
 import { createBotSenders, ADA_BOT_USER_ID, MISS_REFRESH_MS } from "../src/bot-senders.js";
 import { createMuteList } from "../src/mutes.js";
+import { composeCycleSignal } from "../src/cycle.js";
 
 // twist-plugin-399: every temp folder this file makes is removed after its tests, pass or fail.
 const tempDirs = [];
@@ -843,4 +844,181 @@ test("506: a file-only message is deduped, and dropped for a bot sender or a mut
   const m = await build({ convs: [{ conversation_id: 9 }], convMsgs: { 9: [fileOnly(701, HUMAN, 0)] } }, { mutes });
   await m.producer.pollOnce();
   assert.equal(m.queue.has("conv-msg:701"), false);
+});
+
+// ------------------------------------------------------------------- 508: a poll cut off part-way
+//
+// A deploy aborts the poll mid-list. It used to go on through the list, each sweep failing on the
+// aborted signal and logging its own line. Now the poll ends there with one line.
+
+const SHUTDOWN = "poll stopped by shutdown (AbortError: This operation was aborted): ";
+const TIMED_OUT = "poll stopped, it timed out (TimeoutError: The operation was aborted due to timeout): ";
+
+/** fakeClient whose calls honour the signal as fetch does: an aborted signal rejects with its reason.
+ *  `abortOn(call, calls)` true = the signal fires during that call; `failOn` = calls Twist answers with a 500. */
+function cutOffClient(state, { controller, reason, abortOn = () => false, failOn = [] }) {
+  const inner = fakeClient(state);
+  const calls = [];
+  const wrap = (name, signalOf) => async (...args) => {
+    const call = typeof args[0] === "number" ? `${name} ${args[0]}` : name;
+    calls.push(call);
+    if (abortOn(call, calls)) controller.abort(reason);
+    if (failOn.includes(call)) throw new Error("HTTP 500");
+    const signal = signalOf(args);
+    if (signal?.aborted) throw signal.reason;
+    return inner[name](...args);
+  };
+  return {
+    calls,
+    getUnreadConversations: wrap("getUnreadConversations", ([s]) => s),
+    getUnreadThreads: wrap("getUnreadThreads", ([s]) => s),
+    getConversationMessages: wrap("getConversationMessages", ([, o]) => o?.signal),
+    getThreadComments: wrap("getThreadComments", ([, o]) => o?.signal),
+    getThread: wrap("getThread", ([, s]) => s),
+    markThreadRead: wrap("markThreadRead", ([, , s]) => s),
+  };
+}
+
+/** One process's poll over `stores` (made when omitted), so a second call is the next process. */
+async function poll508(state, opts = {}, stores) {
+  if (!stores) {
+    const dir = tempDir("twist508-");
+    stores = { queue: createQueueStore(join(dir, "queue.json")), cursors: createCursorStore(join(dir, "cursors.json")) };
+    await stores.queue.load();
+    await stores.cursors.load();
+    await opts.seed?.(stores);
+  }
+  const controller = new AbortController();
+  if (opts.abortedAtStart) controller.abort(opts.reason);
+  const client = cutOffClient(state, { ...opts, controller });
+  const logs = [];
+  const producer = createProducer({
+    client, ...stores, botUserId: BOT, freshSinceTs: FRESH_TS, now: () => NOW_MS,
+    log: (m) => logs.push(m), abortSignal: controller.signal,
+  });
+  let error = null;
+  await producer.pollOnce().catch((err) => { error = err; });
+  return { ...stores, calls: client.calls, logs, error };
+}
+
+const dm = (id) => ({ id: 5000 + id, obj_index: 3, creator: 427360, posted_ts: FRESH_TS + id, content: `dm ${id}` });
+const convState = (...ids) => ({
+  convs: ids.map((id) => ({ conversation_id: id })),
+  convMsgs: Object.fromEntries(ids.map((id) => [id, [dm(id)]])),
+});
+const threadState = (...ids) => ({
+  threads: ids.map((id) => ({ thread_id: id, channel_id: 3, direct_mention: true })),
+  threadObjs: Object.fromEntries(ids.map((id) => [id, { id, title: "t", content: MENTION, creator: 427360, posted_ts: FRESH_TS + id }])),
+  threadComments: Object.fromEntries(ids.map((id) => [id, [{ id: 8000 + id, obj_index: 1, creator: 427360, posted_ts: FRESH_TS + id, content: MENTION }]])),
+});
+
+test("508: a shutdown mid-conversations starts no further sweep and logs one line with the count left", async () => {
+  const state = { ...convState(1, 2, 3, 4, 5), ...threadState(7) };
+  const cut = await poll508(state, { abortOn: (c) => c === "getConversationMessages 2" });
+  assert.deepEqual(cut.calls, ["getUnreadConversations", "getConversationMessages 1", "getConversationMessages 2"]);
+  assert.deepEqual(cut.logs, [`${SHUTDOWN}4 conversation sweeps left, unread threads not read`]);
+  assert.equal(cut.error, null);
+});
+
+test("508: a shutdown mid-threads starts no further sweep and logs one line with the count left", async () => {
+  const cut = await poll508(threadState(7, 8, 9), { abortOn: (c) => c === "getThreadComments 8" });
+  assert.equal(cut.calls.at(-1), "getThreadComments 8");
+  assert.deepEqual(cut.logs, [`${SHUTDOWN}2 thread sweeps left`]);
+  assert.equal(cut.error, null);
+});
+
+test("508: no cursor moves for a sweep cut off or never started, and the next process picks those messages up", async () => {
+  const state = { ...convState(1, 2, 3), ...threadState(7) };
+  const cut = await poll508(state, { abortOn: (c) => c === "getConversationMessages 2" });
+  assert.equal(cut.cursors.getCursor("conversations", 1), 3);
+  for (const id of [2, 3]) assert.equal(cut.cursors.isFirstSight("conversations", id), true, `conversation ${id}`);
+  assert.equal(cut.cursors.isFirstSight("threads", 7), true);
+  const next = await poll508(state, {}, cut);
+  for (const id of ["conv-msg:5001", "conv-msg:5002", "conv-msg:5003", "thread-post:7", "thread-comment:8007"]) {
+    assert.equal(next.queue.has(id), true, id);
+  }
+  assert.deepEqual(next.logs, []);
+});
+
+test("508: a tracked conversation cut off between pages keeps the cursor of the last page it queued", async () => {
+  const state = { convs: [{ conversation_id: 9 }], convMsgs: { 9: msgRun(1, 45) } };
+  const cut = await poll508(state, {
+    seed: ({ cursors }) => cursors.setCursor("conversations", 9, 0),
+    abortOn: (c, calls) => calls.filter((x) => x === "getConversationMessages 9").length === 2,
+  });
+  assert.equal(cut.cursors.getCursor("conversations", 9), 30);
+  assert.deepEqual(cut.logs, [`${SHUTDOWN}1 conversation sweep left, unread threads not read`]);
+  const next = await poll508(state, {}, cut);
+  assert.equal(next.cursors.getCursor("conversations", 9), 45);
+  assert.equal(next.queue.has("conv-msg:1045"), true);
+});
+
+test("508: a new thread cut off while its opening post is fetched is not marked seen, so the post is not lost", async () => {
+  const state = threadState(7, 8);
+  const cut = await poll508(state, { abortOn: (c) => c === "getThread 7" });
+  assert.equal(cut.cursors.isFirstSight("threads", 7), true);
+  assert.deepEqual(cut.logs, [`${SHUTDOWN}2 thread sweeps left`]);
+  const next = await poll508(state, {}, cut);
+  assert.equal(next.queue.has("thread-post:7"), true);
+  assert.equal(next.queue.has("thread-comment:8007"), true);
+});
+
+test("508: a mark-read cut off adds no line of its own, and that thread's messages are already queued", async () => {
+  const cut = await poll508(threadState(7, 8), { abortOn: (c) => c === "markThreadRead 7" });
+  assert.deepEqual(cut.logs, [`${SHUTDOWN}1 thread sweep left`]);
+  assert.equal(cut.cursors.getCursor("threads", 7), 1);
+  assert.equal(cut.queue.has("thread-comment:8007"), true);
+});
+
+test("508: a signal that fires before or during the unread lists ends the poll with one line", async () => {
+  const state = { ...convState(1), ...threadState(7) };
+  const before = await poll508(state, { abortedAtStart: true });
+  assert.deepEqual(before.calls, []);
+  assert.deepEqual(before.logs, [`${SHUTDOWN}unread conversations and threads not read`]);
+  const convs = await poll508(state, { abortOn: (c) => c === "getUnreadConversations" });
+  assert.deepEqual(convs.calls, ["getUnreadConversations"]);
+  assert.deepEqual(convs.logs, [`${SHUTDOWN}unread conversations and threads not read`]);
+  const threads = await poll508(state, { abortOn: (c) => c === "getUnreadThreads" });
+  assert.equal(threads.calls.at(-1), "getUnreadThreads");
+  assert.deepEqual(threads.logs, [`${SHUTDOWN}0 conversation sweeps left, unread threads not read`]);
+  for (const r of [before, convs, threads]) assert.equal(r.error, null);
+});
+
+test("508: a sweep that fails for another reason is logged by itself and the rest of the list is swept", async () => {
+  const state = { ...convState(1, 2, 3), ...threadState(7, 8) };
+  const r = await poll508(state, { failOn: ["getConversationMessages 1", "getThreadComments 7"] });
+  assert.deepEqual(r.logs, ["conv sweep 1 failed: Error: HTTP 500", "thread sweep 7 failed: Error: HTTP 500"]);
+  for (const id of ["conv-msg:5002", "conv-msg:5003", "thread-comment:8008"]) assert.equal(r.queue.has(id), true, id);
+  assert.equal(r.error, null);
+});
+
+test("508: a real failure that lands as the signal fires keeps its own line beside the stop line", async () => {
+  const c = "getConversationMessages 1";
+  const conv = await poll508(convState(1, 2, 3), { abortOn: (x) => x === c, failOn: [c] });
+  assert.deepEqual(conv.logs, ["conv sweep 1 failed: Error: HTTP 500", `${SHUTDOWN}2 conversation sweeps left, unread threads not read`]);
+  const t = "getThreadComments 7";
+  const thread = await poll508(threadState(7, 8), { abortOn: (x) => x === t, failOn: [t] });
+  assert.deepEqual(thread.logs, ["thread sweep 7 failed: Error: HTTP 500", `${SHUTDOWN}1 thread sweep left`]);
+});
+
+test("508: a list that fails for another reason still rejects the poll, unlogged here, as before", async () => {
+  for (const call of ["getUnreadConversations", "getUnreadThreads"]) {
+    const r = await poll508(convState(1), { failOn: [call] });
+    assert.match(String(r.error), /HTTP 500/, call);
+    assert.deepEqual(r.logs, [], call);
+  }
+});
+
+test("508: a poll that runs out of time says TimeoutError, never shutdown, and still rejects", async () => {
+  // The reason a real cycle deadline gives, through the same composed signal the monitor hands over.
+  const { signal } = composeCycleSignal(new AbortController().signal, { deadlineMs: 1 });
+  if (!signal.aborted) await new Promise((r) => signal.addEventListener("abort", r, { once: true }));
+  const { reason } = signal;
+  const convs = await poll508(convState(1, 2, 3), { reason, abortOn: (c) => c === "getConversationMessages 2" });
+  assert.deepEqual(convs.logs, [`${TIMED_OUT}2 conversation sweeps left, unread threads not read`]);
+  assert.equal(convs.calls.at(-1), "getConversationMessages 2");
+  assert.equal(convs.error, reason, "rejects as a timed-out poll always has, so an abandoned cycle claims nothing");
+  const threads = await poll508(threadState(7, 8), { reason, abortOn: (c) => c === "getThreadComments 7" });
+  assert.deepEqual(threads.logs, [`${TIMED_OUT}2 thread sweeps left`]);
+  assert.equal(threads.error, reason);
 });
