@@ -9,6 +9,7 @@ import { createProducer, MAX_PAGES_PER_POLL } from "../src/producer.js";
 import { createBotSenders, ADA_BOT_USER_ID, MISS_REFRESH_MS } from "../src/bot-senders.js";
 import { createMuteList } from "../src/mutes.js";
 import { composeCycleSignal } from "../src/cycle.js";
+import { TwistError } from "../src/twist-client.js";
 
 // twist-plugin-399: every temp folder this file makes is removed after its tests, pass or fail.
 const tempDirs = [];
@@ -855,15 +856,15 @@ const SHUTDOWN = "poll stopped by shutdown (AbortError: This operation was abort
 const TIMED_OUT = "poll stopped, it timed out (TimeoutError: The operation was aborted due to timeout): ";
 
 /** fakeClient whose calls honour the signal as fetch does: an aborted signal rejects with its reason.
- *  `abortOn(call, calls)` true = the signal fires during that call; `failOn` = calls Twist answers with a 500. */
-function cutOffClient(state, { controller, reason, abortOn = () => false, failOn = [] }) {
+ *  `abortOn(call, calls)` true = the signal fires during that call; `failOn` = calls that fail, with `failure` or a 500. */
+function cutOffClient(state, { controller, reason, abortOn = () => false, failOn = [], failure = new Error("HTTP 500") }) {
   const inner = fakeClient(state);
   const calls = [];
   const wrap = (name, signalOf) => async (...args) => {
     const call = typeof args[0] === "number" ? `${name} ${args[0]}` : name;
     calls.push(call);
     if (abortOn(call, calls)) controller.abort(reason);
-    if (failOn.includes(call)) throw new Error("HTTP 500");
+    if (failOn.includes(call)) throw failure;
     const signal = signalOf(args);
     if (signal?.aborted) throw signal.reason;
     return inner[name](...args);
@@ -1080,4 +1081,378 @@ test("508: a poll that runs out of time before or during the unread lists says s
   assert.deepEqual(convs.logs, [`${TIMED_OUT}unread conversations and threads not read`]);
   assert.deepEqual(threads.logs, [`${TIMED_OUT}0 conversation sweeps left, unread threads not read`]);
   for (const [name, r] of Object.entries({ before, convs, threads })) assert.equal(r.error, reason, name);
+});
+
+// ------------------------------------------------------------------- 522: an opening post whose fetch fails
+//
+// A thread's opening post is read once, at first sight. When that read failed, the thread still got its
+// cursor, so a mention in the post was never seen. Now a later poll reads it again.
+
+const http = (status) => new TwistError(`twist threads/getone: HTTP ${status}`, { status });
+const PASSING = {
+  "an HTTP 500": () => { throw http(500); },
+  "an HTTP 503": () => { throw http(503); },
+  "an HTTP 429": () => { throw http(429); },
+  "a lost connection": () => { throw new TypeError("fetch failed"); },
+  "a timeout": () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); },
+};
+const HOUR = 3600_000;
+const WAITING_AT_MOST = 100;
+const RETRIES_PER_POLL = 3;
+
+/** Processes over one folder: each `start()` loads both stores from disk, as a boot does. `clock.now` is the time;
+ *  `twist.getThread`, when set, answers instead of the fake (it gets the id and the signal). */
+function world522(state) {
+  const dir = tempDir("twist522-");
+  const w = { clock: { now: NOW_MS }, twist: {}, posts: [], acked: [], logs: [] };
+  w.start = async ({ freshSinceTs = FRESH_TS, wrap = (stores) => stores, ...deps } = {}) => {
+    const stores = { queue: createQueueStore(join(dir, "queue.json")), cursors: createCursorStore(join(dir, "cursors.json")) };
+    await stores.queue.load();
+    await stores.cursors.load();
+    const inner = fakeClient(state);
+    const client = {
+      ...inner,
+      getThread: async (id, signal) => {
+        w.posts.push(id);
+        return w.twist.getThread ? w.twist.getThread(id, signal) : inner.getThread(id);
+      },
+    };
+    const producer = createProducer({
+      client, ...wrap(stores), botUserId: BOT, freshSinceTs, now: () => w.clock.now, log: (m) => w.logs.push(m),
+      fastAck: async (item) => { w.acked.push(item.id); }, ...deps,
+    });
+    return { ...stores, poll: () => producer.pollOnce() };
+  };
+  /** Polls every `step` ms until `for` ms have passed. */
+  w.pollFor = async (p, ms, step = 5_000) => {
+    for (const end = w.clock.now + ms; w.clock.now < end;) {
+      w.clock.now += step;
+      await p.poll();
+    }
+  };
+  return w;
+}
+
+for (const [name, fail] of Object.entries(PASSING)) {
+  test(`522: after ${name} the opening post is read by a later poll and queued once`, async () => {
+    const state = threadState(7);
+    const w = world522(state);
+    const p = await w.start();
+    w.twist.getThread = fail;
+    await p.poll();
+    assert.equal(p.queue.has("thread-comment:8007"), true, "the comments don't wait for the post");
+    assert.deepEqual(w.posts, [7], "the same poll doesn't try twice");
+    state.threads = []; // marked read by that sweep, so Twist no longer lists it
+    delete w.twist.getThread;
+    await w.pollFor(p, 60_000);
+    assert.equal(p.queue.get("thread-post:7")?.content, MENTION);
+    assert.equal(p.queue.get("thread-post:7").channelId, 3);
+    assert.equal(p.queue.get("thread-post:7").firstSightBacklog, false);
+    assert.deepEqual(w.posts, [7, 7], "and not read again once it is queued");
+    assert.deepEqual(w.acked, ["thread-comment:8007", "thread-post:7"]);
+  });
+}
+
+test("522: an opening post with no comments under it is retried too", async () => {
+  const state = { ...threadState(7), threadComments: {} };
+  const w = world522(state);
+  const p = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await p.poll();
+  delete w.twist.getThread;
+  await w.pollFor(p, 60_000);
+  assert.deepEqual(p.queue.itemsInState("queued").map((i) => i.id), ["thread-post:7"]);
+});
+
+for (const status of [403, 404, 410]) {
+  test(`522: an opening post Twist answers with ${status} is given up at once, and its comments are queued`, async () => {
+    const w = world522(threadState(7));
+    const p = await w.start();
+    w.twist.getThread = () => { throw http(status); };
+    await p.poll();
+    await w.pollFor(p, HOUR, 60_000);
+    assert.deepEqual(w.posts, [7]);
+    assert.equal(p.queue.has("thread-comment:8007"), true);
+    assert.equal(p.cursors.getCursor("threads", 7), 1);
+    assert.deepEqual(w.logs, [`thread post fetch failed 7: TwistError: twist threads/getone: HTTP ${status} (not tried again: Twist won't give it)`]);
+  });
+}
+
+test("522: a thread deleted between two tries is given up at that try", async () => {
+  const w = world522(threadState(7));
+  const p = await w.start();
+  w.twist.getThread = () => { throw http(w.posts.length === 1 ? 500 : 404); };
+  await p.poll();
+  await w.pollFor(p, HOUR, 60_000);
+  assert.deepEqual(w.posts, [7, 7]);
+  assert.equal(w.logs.length, 2);
+  assert.match(w.logs[1], /HTTP 404 \(not tried again/);
+});
+
+test("522: an opening post that keeps failing is tried for 24 hours, at most 15 minutes apart, with two log lines", async () => {
+  const w = world522(threadState(7));
+  const tries = [];
+  w.twist.getThread = () => { tries.push(w.clock.now - NOW_MS); throw http(500); };
+  const p = await w.start();
+  await p.poll();
+  assert.equal(p.queue.has("thread-comment:8007"), true);
+  await w.pollFor(p, 10 * 60_000);
+  assert.ok(tries.length >= 5 && tries.length <= 12, `${tries.length} tries in the first ten minutes: ${tries}`);
+  assert.equal(tries[1], 5_000, "the next poll tries again");
+  await w.pollFor(p, 26 * HOUR, 60_000);
+  const gaps = tries.slice(1).map((t, i) => t - tries[i]);
+  assert.ok(Math.max(...gaps) <= 16 * 60_000, `longest wait ${Math.max(...gaps)} ms`);
+  assert.ok(tries.length < 120, `${tries.length} tries`);
+  assert.ok(tries.at(-1) >= 24 * HOUR && tries.at(-1) < 24.5 * HOUR, `last try at ${tries.at(-1)} ms`);
+  assert.deepEqual(w.logs, [
+    "thread post fetch failed 7: TwistError: twist threads/getone: HTTP 500",
+    "thread post fetch failed 7: TwistError: twist threads/getone: HTTP 500 (not tried again: 24 h of tries)",
+  ]);
+  const next = await w.start();
+  await w.pollFor(next, HOUR, 60_000);
+  assert.equal(tries.length, w.posts.length);
+  assert.ok(tries.at(-1) < 24.5 * HOUR, "a restart doesn't start it again");
+});
+
+test("522: the 24 hours count from the first failure, across a restart", async () => {
+  const w = world522(threadState(7));
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  w.clock.now += 25 * HOUR;
+  const p = await w.start();
+  await p.poll();
+  assert.match(w.logs.at(-1), /not tried again: 24 h of tries/);
+  const tried = w.posts.length;
+  await w.pollFor(p, HOUR, 60_000);
+  assert.equal(w.posts.length, tried);
+});
+
+test("522: an opening post whose fetch hangs doesn't hold its comments back, and is tried again", async () => {
+  const state = threadState(7);
+  const w = world522(state);
+  // The cycle's own deadline, far longer than the post's.
+  const { signal } = composeCycleSignal(new AbortController().signal, { deadlineMs: 2_000 });
+  const p = await w.start({ abortSignal: signal, postTimeoutMs: 20 });
+  w.twist.getThread = (_id, s) => new Promise((_, reject) => s.addEventListener("abort", () => reject(s.reason), { once: true }));
+  await p.poll().catch(() => {}); // a poll that runs out of time rejects
+  assert.equal(p.queue.has("thread-comment:8007"), true, "the comments don't wait for the post");
+  assert.equal(signal.aborted, false, "the poll goes on inside its own deadline");
+  assert.match(w.logs.join("\n"), /^thread post fetch failed 7: TimeoutError/);
+  delete w.twist.getThread;
+  await w.pollFor(p, 60_000);
+  assert.equal(p.queue.has("thread-post:7"), true);
+});
+
+test("522: a retry in the next process queues only the post: what was answered stays answered", async () => {
+  const state = threadState(7);
+  const w = world522(state);
+  const before = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await before.poll();
+  await before.queue.transition("thread-comment:8007", { state: "done" }, w.clock.now);
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  // Twist still lists the thread, and the next process's fresh window starts after the post was written.
+  const p = await w.start({ freshSinceTs: FRESH_TS + 100 });
+  await p.poll();
+  assert.deepEqual(p.queue.itemsInState("queued").map((i) => i.id), ["thread-post:7"]);
+  assert.equal(p.queue.get("thread-post:7").firstSightBacklog, false, "fresh when the thread was first seen, so still answered");
+  assert.equal(p.queue.get("thread-comment:8007").state, "done");
+  assert.deepEqual(w.acked, ["thread-comment:8007", "thread-post:7"]);
+  await p.queue.transition("thread-post:7", { state: "done" }, w.clock.now);
+  await w.pollFor(await w.start(), HOUR, 60_000);
+  assert.deepEqual(w.posts, [7, 7]);
+  assert.deepEqual(w.acked, ["thread-comment:8007", "thread-post:7"]);
+});
+
+test("522: a thread that was backlog at first sight stays unanswered when its post is read later", async () => {
+  const state = threadState(7);
+  state.threadObjs[7].posted_ts = FRESH_TS - 5000;
+  const w = world522(state);
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  const p = await w.start();
+  await p.poll();
+  assert.equal(p.queue.get("thread-post:7").firstSightBacklog, true);
+  assert.deepEqual(w.acked, ["thread-comment:8007"]);
+  assert.equal(p.queue.pendingPostCount(), 0);
+});
+
+test("522: a thread whose comments are already backlog leaves no retry behind", async () => {
+  const state = threadState(7);
+  state.threadComments[7][0].posted_ts = FRESH_TS - 4000;
+  const w = world522(state);
+  w.twist.getThread = PASSING["an HTTP 500"];
+  const p = await w.start();
+  await p.poll();
+  await w.pollFor(p, HOUR, 60_000);
+  assert.deepEqual(w.posts, [7]);
+  assert.equal(p.queue.pendingPostCount(), 0);
+  assert.equal(p.queue.get("thread-comment:8007").firstSightBacklog, true);
+  assert.deepEqual(w.logs, ["thread post fetch failed 7: TwistError: twist threads/getone: HTTP 500 (not tried again: the thread is backlog)"]);
+});
+
+/** The process ends right after the one queue write `n` of its life: what later code would write never lands. */
+const endsAfterWrite = (n) => ({ queue, cursors }) => {
+  let writes = 0;
+  const enqueueAll = async (...args) => {
+    if (writes < n) await queue.enqueueAll(...args);
+    writes++;
+    throw new Error("stopped here");
+  };
+  return { queue: { ...queue, enqueueAll }, cursors };
+};
+
+test("522: the comments and the retry land in one write, before the cursor", async () => {
+  const w = world522(threadState(7));
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start({ wrap: endsAfterWrite(1) })).poll();
+  const p = await w.start();
+  assert.equal(p.queue.has("thread-comment:8007"), true);
+  assert.equal(p.queue.pendingPostCount(), 1);
+  assert.equal(p.cursors.isFirstSight("threads", 7), true, "the cursor comes after");
+});
+
+test("522: the post and the end of its retry land in one write, so a stop there answers it once", async () => {
+  const state = threadState(7);
+  const w = world522(state);
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  state.threads = []; // so the retry's write is the poll's first
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  await (await w.start({ wrap: endsAfterWrite(1) })).poll();
+  const p = await w.start();
+  assert.equal(p.queue.has("thread-post:7"), true);
+  assert.equal(p.queue.pendingPostCount(), 0);
+  await p.queue.transition("thread-post:7", { state: "done" }, w.clock.now);
+  await w.pollFor(p, HOUR, 60_000);
+  assert.equal(p.queue.get("thread-post:7").state, "done");
+  assert.deepEqual(w.posts, [7, 7]);
+});
+
+test("522: a retry left behind for a post that is queued already is dropped without a fetch", async () => {
+  const w = world522(threadState(7));
+  const p = await w.start();
+  await p.poll();
+  await p.queue.transition("thread-post:7", { state: "done" }, w.clock.now);
+  await p.queue.enqueueAll([], w.clock.now, { threadId: 7, post: { channelId: 3, freshSinceTs: FRESH_TS, since: NOW_MS, nextAt: NOW_MS } });
+  await w.pollFor(p, HOUR, 60_000);
+  assert.equal(p.queue.pendingPostCount(), 0);
+  assert.equal(p.queue.get("thread-post:7").state, "done");
+  assert.deepEqual(w.posts, [7]);
+  assert.deepEqual(w.acked, ["thread-comment:8007", "thread-post:7"]);
+});
+
+test("522: an outage can't burst: a few retries a poll, and a bound on how many posts wait", async () => {
+  const ids = Array.from({ length: WAITING_AT_MOST + 2 }, (_, i) => 101 + i);
+  const state = threadState(...ids);
+  const w = world522(state);
+  const p = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await p.poll();
+  assert.equal(p.queue.pendingPostCount(), WAITING_AT_MOST);
+  assert.equal(w.logs.filter((l) => l.endsWith(`(not tried again: ${WAITING_AT_MOST} others are waiting)`)).length, 2);
+  for (const id of ids) assert.equal(p.queue.has(`thread-comment:${8000 + id}`), true, `comment of ${id}`);
+  state.threads = [];
+  delete w.twist.getThread;
+  for (let polls = 0; p.queue.pendingPostCount() > 0; polls++) {
+    assert.ok(polls <= Math.ceil(WAITING_AT_MOST / RETRIES_PER_POLL), "every waiting post gets its turn");
+    w.posts.length = 0;
+    w.clock.now += 5_000;
+    await p.poll();
+    assert.ok(w.posts.length <= RETRIES_PER_POLL, `${w.posts.length} retries in one poll`);
+  }
+  assert.equal(ids.filter((id) => p.queue.has(`thread-post:${id}`)).length, WAITING_AT_MOST);
+});
+
+test("522: a post the bot wrote itself is not queued by a retry, nor read again", async () => {
+  const state = threadState(7);
+  state.threadObjs[7].creator = BOT;
+  const w = world522(state);
+  const p = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await p.poll();
+  delete w.twist.getThread;
+  await w.pollFor(p, HOUR, 60_000);
+  assert.equal(p.queue.has("thread-post:7"), false);
+  assert.deepEqual(w.posts, [7, 7]);
+});
+
+test("522: a stop between the failed fetch and the thread's cursor loses nothing and queues nothing twice", async () => {
+  const w = world522(threadState(7));
+  w.twist.getThread = PASSING["an HTTP 500"];
+  // The process ends as the cursor is written: the write never happens.
+  const wrap = ({ queue, cursors }) => ({ queue, cursors: { ...cursors, setCursor: async () => { throw new Error("stopped here"); } } });
+  await (await w.start({ wrap })).poll();
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  const p = await w.start();
+  assert.equal(p.cursors.isFirstSight("threads", 7), true, "precondition: the cursor was not written");
+  await w.pollFor(p, HOUR, 60_000);
+  assert.deepEqual(p.queue.itemsInState("queued").map((i) => i.id).sort(), ["thread-comment:8007", "thread-post:7"]);
+  assert.deepEqual(w.acked, ["thread-comment:8007", "thread-post:7"]);
+  assert.deepEqual(w.posts, [7, 7]);
+});
+
+test("522: the retry is kept until the post is on disk", async () => {
+  const w = world522(threadState(7));
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  // The write that carries the post fails; any other lands.
+  const wrap = ({ queue, cursors }) => ({
+    cursors,
+    queue: {
+      ...queue,
+      enqueueAll: async (items, ...rest) => {
+        if (items.length) throw new Error("ENOSPC");
+        return queue.enqueueAll(items, ...rest);
+      },
+    },
+  });
+  const full = await w.start({ wrap });
+  await full.poll();
+  assert.match(w.logs.at(-1), /thread sweep 7 failed: Error: ENOSPC/);
+  const p = await w.start();
+  await p.poll();
+  assert.equal(p.queue.has("thread-post:7"), true);
+});
+
+test("522: a retry cut off by a shutdown counts as a thread sweep left, and the next process makes it", async () => {
+  const state = threadState(7, 8);
+  const w = world522(state);
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await (await w.start()).poll();
+  state.threads = [];
+  w.logs.length = 0;
+  w.clock.now += 60_000;
+  const controller = new AbortController();
+  w.twist.getThread = (_id, signal) => { controller.abort(); throw signal.reason; };
+  await (await w.start({ abortSignal: controller.signal })).poll();
+  assert.deepEqual(w.logs, [`${SHUTDOWN}2 thread sweeps left`]);
+  delete w.twist.getThread;
+  const p = await w.start();
+  await p.poll();
+  for (const id of [7, 8]) assert.equal(p.queue.has(`thread-post:${id}`), true, `thread ${id}`);
+});
+
+test("522: an abort whose reason is neither an AbortError nor a TimeoutError reads as a shutdown", async () => {
+  const reason = new Error("host restart");
+  const cut = await poll508(convState(1, 2), { reason, abortOn: (c) => c === "getConversationMessages 1" });
+  assert.deepEqual(cut.logs, ["poll stopped by shutdown (Error: host restart): 2 conversation sweeps left, unread threads not read"]);
+  assert.equal(cut.error, null);
+});
+
+test("522: a real failure named AbortError that isn't the signal's own reason is logged singly", async () => {
+  const c = "getConversationMessages 1";
+  const other = new DOMException("This operation was aborted", "AbortError");
+  const r = await poll508(convState(1, 2), { abortOn: (x) => x === c, failOn: [c], failure: other });
+  assert.deepEqual(r.logs, [
+    "conv sweep 1 failed: AbortError: This operation was aborted",
+    `${SHUTDOWN}1 conversation sweep left, unread threads not read`,
+  ]);
 });
