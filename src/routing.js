@@ -47,6 +47,16 @@ export function cleanTwistMarkup(text) {
 }
 
 /**
+ * A queue item with nothing to answer: its text is empty once trimmed and cleaned, and it has no file
+ * (`attachmentCount`, set by the producer, a positive whole number when there are files; missing on items
+ * queued before twist-plugin-506, which then read as no file). The consumer skips it as `empty` and
+ * fastAckDecision never gives it a ⏳, so nothing shows it as answered.
+ */
+export function isEmptyMessage(item) {
+  return !cleanTwistMarkup((item?.content ?? "").trim()) && !(Number.isInteger(item?.attachmentCount) && item.attachmentCount > 0);
+}
+
+/**
  * Classify a conversation (DM) by participant count.
  * Twist conversations carry a `user_ids` array; 2 participants (bot + one human)
  * is a 1:1 DM, more is a group DM.
@@ -183,6 +193,7 @@ export function isBareCronFailureAlert(text) {
 export function fastAckDecision(item, { botUserId, nowMs, replayHorizonMs }) {
   if (item.firstSightBacklog) return "none";
   if (nowMs - (item.postedTs ?? 0) * 1000 > replayHorizonMs) return "none"; // postedTs is seconds
+  if (isEmptyMessage(item)) return "none"; // nothing to answer: no text, no file (twist-plugin-506)
   if (contentMentionsBot(item.content, botUserId)) return "ack";
   return item.kind === "conv" ? "peer-kind" : "none"; // threads are mention-only
 }

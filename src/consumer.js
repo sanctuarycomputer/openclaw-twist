@@ -1,6 +1,6 @@
 // State-machine orchestration. All effects are injected; nothing here touches
 // the network or the SDK directly, so the whole delivery guarantee is testable.
-import { contentMentionsBot, fastAckDecision } from "./routing.js";
+import { contentMentionsBot, fastAckDecision, isEmptyMessage } from "./routing.js";
 import { createRateLimiter, emitFailure, failureCause, stdoutSink } from "./failure-line.js";
 
 export const BACKOFF_MS = [30_000, 120_000, 600_000, 3_600_000, 3_600_000];
@@ -96,7 +96,8 @@ export function isPermanentError(err) {
  *
  * `bot-sender` comes first: the producer already drops bot posts, so this only catches what
  * was queued before it did (or by a producer without the guard). `muted` is the same for a
- * peer in the mute list (mutes.js): items queued before the mute landed.
+ * peer in the mute list (mutes.js): items queued before the mute landed. `empty` (no text, no file,
+ * twist-plugin-506) comes last, so every other reason keeps its place ahead of it.
  */
 export function syncSkipReason(item, nowMs, botUserId, isBotSender = () => false, isMuted = () => false) {
   if (isBotSender(item)) return "bot-sender";
@@ -105,6 +106,7 @@ export function syncSkipReason(item, nowMs, botUserId, isBotSender = () => false
   // postedTs is in seconds.
   if (nowMs - (item.postedTs ?? 0) * 1000 > REPLAY_HORIZON_MS) return "stale";
   if (item.kind !== "conv" && !contentMentionsBot(item.content, botUserId)) return "no-mention";
+  if (isEmptyMessage(item)) return "empty";
   return null;
 }
 
@@ -207,6 +209,9 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
    * @param {string} [kind] "dm" | "groupdm" | "thread", when the peer has been classified
    */
   const wasFastAcked = (item, kind) => {
+    // Queued before twist-plugin-506 (no attachmentCount): the old rule acked every 1:1 DM message,
+    // empty or not, so an empty one from then may wear a ⏳ its `empty` skip must clear.
+    if (item.attachmentCount === undefined && isEmptyMessage(item)) return item.kind === "conv";
     // Re-run the producer's own rule AS OF INGESTION — `enqueuedAt`, not now(). That is the
     // moment the ack decision was made, and it matters: an item that was already past the
     // replay horizon when it arrived was never acked, so after a long outage a mass `stale`
