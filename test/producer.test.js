@@ -773,6 +773,8 @@ test("mute list: a muted conversation and thread are dropped, the cursor advance
 const ATTACHMENT_NAME = "Quarterly deck 506.pdf";
 const ATTACHMENT_URL = "https://files.twist.com/as/506/deck.pdf";
 const attachment = { attachment_id: "a1", file_name: ATTACHMENT_NAME, title: ATTACHMENT_NAME, file_size: 10, url: ATTACHMENT_URL, url_type: "file" };
+// Twist puts link previews in `attachments` too, with no file_name or file_size (supervisor's 506 probe).
+const linkPreview = { attachment_id: "p1", title: "A page", description: "d", favicon: "f", image: "i", image_height: 1, image_width: 1, url: "https://example.com/506", url_type: "website" };
 
 test("506: the queue item keeps the attachment count, never a file name or link", async () => {
   const { queue, producer } = await build({
@@ -781,12 +783,17 @@ test("506: the queue item keeps the attachment count, never a file name or link"
       { id: 501, obj_index: 0, creator: 427360, posted_ts: FRESH_TS + 100, content: "", attachments: [attachment, { ...attachment, attachment_id: "a2" }] },
       { id: 502, obj_index: 1, creator: 427360, posted_ts: FRESH_TS + 101, content: "hi" },
       { id: 503, obj_index: 2, creator: 427360, posted_ts: FRESH_TS + 102, content: "", attachments: "not a list" },
+      { id: 504, obj_index: 3, creator: 427360, posted_ts: FRESH_TS + 103, content: "", attachments: [linkPreview] },
+      { id: 505, obj_index: 4, creator: 427360, posted_ts: FRESH_TS + 104, content: "", attachments: [linkPreview, attachment, { file_name: "x.pdf" }, null] },
     ] },
   });
   await producer.pollOnce();
   assert.equal(queue.get("conv-msg:501").attachmentCount, 2);
   assert.equal(queue.get("conv-msg:502").attachmentCount, 0);
   assert.equal(queue.get("conv-msg:503").attachmentCount, 0);
+  // Only files count: a link preview, a half-formed entry and null do not (a link-only message reads 0).
+  assert.equal(queue.get("conv-msg:504").attachmentCount, 0);
+  assert.equal(queue.get("conv-msg:505").attachmentCount, 1);
   const stored = JSON.stringify(queue.get("conv-msg:501"));
   assert.equal(stored.includes(ATTACHMENT_NAME), false);
   assert.equal(stored.includes(ATTACHMENT_URL), false);
