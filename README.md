@@ -8,7 +8,7 @@ Built and used in production at [Sanctuary Computer](https://sanctuary.computer)
 
 | Context | Behavior | Session |
 |---|---|---|
-| **1:1 DM** | Replies to every message | Persistent per-DM |
+| **1:1 DM** | Replies to every message with text or a file (one with neither is skipped) | Persistent per-DM |
 | **Group DM** (multi-person) | Replies **only** when the bot is `@mentioned` | Per-conversation |
 | **Channel thread** | Replies **only** when the bot is `@mentioned` | Separate per thread |
 
@@ -290,7 +290,7 @@ mkdir -p node_modules && ln -s "$(npm root -g)/openclaw" node_modules/openclaw
 ## Limitations (v1)
 
 - Single account per workspace.
-- Inbound attachments are not passed to the agent: Stacksbot reads a message's attachments through twist-ai and downloads them with `scripts/twist-attachment.mjs` in the stacksbot repo (PDFs and images). A message that is only files (no text) still starts a turn: the agent reads a fixed note saying it has no text, how many files are attached, and which Twist conversation or thread and message they are on, never a file name or link. No outbound attachments or media.
+- Inbound attachments are not passed to the agent: Stacksbot reads a message's attachments through twist-ai and downloads them with `scripts/twist-attachment.mjs` in the stacksbot repo (PDFs and images). In a 1:1 DM a message that is only files (no text) still starts a turn (in a group DM or thread it needs an `@mention` like any other): the agent reads a fixed note saying it has no text, how many files are attached, and which Twist conversation or thread and message they are on, never a file name or link. No outbound attachments or media.
 - No streaming (replies post as a whole message).
 - Reactions are status indicators only (not used as triggers).
 - Group **group-mentions** (`twist-group-mention://`) aren't treated as a direct mention.

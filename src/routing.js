@@ -78,7 +78,8 @@ export function contentMentionsBot(content, botUserId) {
 
 /**
  * Decide whether to respond to an unread CONVERSATION item.
- * - 1:1 DM  → respond to every new human message (option A: persistent session).
+ * - 1:1 DM  → respond to every new human message with text or a file (option A: persistent session);
+ *   one with neither is skipped as `empty` by the consumer (twist-plugin-506).
  * - group DM → respond only when Stacksbot is @mentioned.
  * @param {{ kind: "dm"|"groupdm", directMention: boolean }} p
  */
