@@ -816,8 +816,15 @@ test("506: a file-only message is deduped, and dropped for a bot sender or a mut
   await producer.pollOnce();
   assert.equal(queue.has("conv-msg:601"), false);
   assert.equal(queue.has("conv-msg:602"), true);
-  // The same message seen again (a webhook racing the poll) is not queued or acked twice.
-  await producer.sweepContainer({ kind: "conversation", id: 9 });
+  // The same message fetched again from a cursor that never moved (a lost cursors.json, or a
+  // second sweep) is not queued or acked twice: the queue's id is the dedup (spec-1 SP1).
+  const cursors2 = createCursorStore(join(tempDir("twistc506-"), "cursors.json"));
+  await cursors2.load();
+  const again = createProducer({
+    client: fakeClient(state), queue, cursors: cursors2, botUserId: BOT, freshSinceTs: FRESH_TS, now: () => NOW_MS,
+    log: () => {}, fastAck: async (it) => acked.push(it.id), botSenders: withBots(state, logs),
+  });
+  await again.pollOnce();
   assert.equal(queue.itemsInState("queued").length, 1);
   assert.deepEqual(acked, ["conv-msg:602"]);
 

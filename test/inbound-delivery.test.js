@@ -96,17 +96,17 @@ test("a DM reply is still posted once, as written", { skip }, async () => {
 });
 
 // twist-plugin-506: a message that is only files starts a turn; one with nothing does not.
-const FILE_ONLY_2 = "[This message has no text, only 2 attached files. Read the attachments as TOOLS.md says before answering.]";
+const FILE_ONLY_2 = "[This message has no text, only 2 attached files (Twist conversation 77, message 501). Read the attachments as TOOLS.md says before answering.]";
 
 test("506: a file-only DM (no text, 2 files) is dispatched with the fixed file-only body", { skip }, async () => {
-  const { captured } = await runDm({ text: "", attachmentCount: 2 });
+  const { captured } = await runDm({ text: "", attachmentCount: 2, messageId: "501" });
   assert.ok(captured, "dispatchReply was called");
-  assert.equal(captured.ctxPayload.BodyForAgent, FILE_ONLY_2);
-  assert.equal(captured.ctxPayload.RawBody, FILE_ONLY_2);
+  const { Body, BodyForAgent, RawBody, CommandBody } = captured.ctxPayload;
+  assert.deepEqual({ Body, BodyForAgent, RawBody, CommandBody }, { Body: FILE_ONLY_2, BodyForAgent: FILE_ONLY_2, RawBody: FILE_ONLY_2, CommandBody: FILE_ONLY_2 });
 });
 
 test("506: text that cleans to nothing but a file counts as file-only", { skip }, async () => {
-  const { captured } = await runDm({ text: "  \n ", attachmentCount: 2 });
+  const { captured } = await runDm({ text: "  \n ", attachmentCount: 2, messageId: "501" });
   assert.equal(captured?.ctxPayload.BodyForAgent, FILE_ONLY_2);
 });
 

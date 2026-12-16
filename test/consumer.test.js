@@ -673,9 +673,11 @@ test("506: an empty message (no text, no file) is skipped as empty, with no turn
   });
   await drain(consumer);
   assert.deepEqual(calls.turns, []);
-  assert.deepEqual(calls.reacts, []);
   assert.equal(queue.get("conv-msg:1").reason, "empty");
   assert.equal(queue.get("conv-msg:2").reason, "empty"); // queued before the deploy: no attachmentCount reads 0 files
+  // Nothing shows either as answered. One queued before 506 was fast-acked under the old rule
+  // (a 1:1 DM got ⏳ whatever its text), so its ⏳ is removed; one queued after never had one.
+  assert.deepEqual(calls.reacts, [["conv-msg:2", "remove", "⏳"]]);
 });
 
 test("506: a file-only DM message starts a turn", async () => {
