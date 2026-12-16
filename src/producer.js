@@ -10,6 +10,10 @@ const ITEM_FETCH_LIMIT = 30;
 // the next poll resumes exactly where this one stopped.
 export const MAX_PAGES_PER_POLL = 10;
 
+// Twist puts link previews in `attachments` too, so only files count (entries with
+// file_name and file_size); a number only, so queue.json never holds a file name or link.
+const fileCount = (attachments) => (Array.isArray(attachments) ? attachments.filter((a) => typeof a?.file_name === "string" && a.file_size != null).length : 0);
+
 /**
  * @param {object} deps
  * @param {(item: object, signal?: AbortSignal) => Promise<void>} [deps.fastAck]
@@ -107,6 +111,7 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
       // audience records it as a group and leaves `recipients` empty.
       recipients: raw.recipients ?? null,
       groups: raw.groups ?? null,
+      attachmentCount: fileCount(raw.attachments),
       firstSightBacklog: isBacklog(firstSight, raw.posted_ts),
       state: "queued", attempts: 0, nextAttemptAt: 0, enqueuedAt: now(),
     };

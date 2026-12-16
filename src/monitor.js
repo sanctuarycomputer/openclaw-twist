@@ -231,6 +231,7 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
       // Both halves: a default-audience comment carries its audience in `groups`.
       recipients: item.recipients ?? null,
       groups: item.groups ?? null,
+      attachmentCount: item.attachmentCount,
       text: item.content,
       timestamp: item.postedTs ? item.postedTs * 1000 : Date.now(),
       directMention: contentMentionsBot(item.content, botUserId),
