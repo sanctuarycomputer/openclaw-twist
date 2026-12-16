@@ -78,4 +78,14 @@ test("506: fileOnlyBody says in fixed words that the message has no text, how ma
     fileOnlyBody({ count: 2, kind: "dm", conversationId: 77 }),
     "[This message has no text, only 2 attached files. Read the attachments as TOOLS.md says before answering.]",
   );
+  // Each id is checked on its own, in threads too (spec-2 SQ2).
+  const plain = "[This message has no text, only 1 attached file. Read the attachment as TOOLS.md says before answering.]";
+  assert.equal(fileOnlyBody({ count: 1, kind: "dm", conversationId: 77, messageId: "501 https://x" }), plain);
+  assert.equal(fileOnlyBody({ count: 1, kind: "thread", threadId: "7 https://x", messageId: "88" }), plain);
+  assert.equal(fileOnlyBody({ count: 1, kind: "thread", threadId: 7 }), plain);
+  // A thread message names its thread, never a conversation id it may also carry.
+  assert.equal(
+    fileOnlyBody({ count: 1, kind: "thread", threadId: 7, conversationId: 77, messageId: "88" }),
+    "[This message has no text, only 1 attached file (Twist thread 7, message 88). Read the attachment as TOOLS.md says before answering.]",
+  );
 });

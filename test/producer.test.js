@@ -784,7 +784,7 @@ test("506: the queue item keeps the attachment count, never a file name or link"
       { id: 502, obj_index: 1, creator: 427360, posted_ts: FRESH_TS + 101, content: "hi" },
       { id: 503, obj_index: 2, creator: 427360, posted_ts: FRESH_TS + 102, content: "", attachments: "not a list" },
       { id: 504, obj_index: 3, creator: 427360, posted_ts: FRESH_TS + 103, content: "", attachments: [linkPreview] },
-      { id: 505, obj_index: 4, creator: 427360, posted_ts: FRESH_TS + 104, content: "", attachments: [linkPreview, attachment, { file_name: "x.pdf" }, null] },
+      { id: 505, obj_index: 4, creator: 427360, posted_ts: FRESH_TS + 104, content: "", attachments: [linkPreview, attachment, { file_name: "x.pdf" }, { file_size: 5, url_type: "file" }, null] },
     ] },
   });
   await producer.pollOnce();

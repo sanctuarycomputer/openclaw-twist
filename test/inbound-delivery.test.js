@@ -113,6 +113,10 @@ test("506: text that cleans to nothing but a file counts as file-only", { skip }
 test("506: a DM with no text and no file is not dispatched (missing count reads 0)", { skip }, async () => {
   assert.equal((await runDm({ text: "", attachmentCount: 0 })).captured, undefined);
   assert.equal((await runDm({ text: "" })).captured, undefined);
+  // Only a positive whole number is a file count (spec-2 SQ3).
+  for (const attachmentCount of ["2", -1, 1.5, true, null]) {
+    assert.equal((await runDm({ text: "", attachmentCount })).captured, undefined, `attachmentCount ${JSON.stringify(attachmentCount)}`);
+  }
 });
 
 test("506: a message with text and a file keeps its text as the body, unchanged", { skip }, async () => {

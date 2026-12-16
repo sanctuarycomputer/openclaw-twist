@@ -680,6 +680,16 @@ test("506: an empty message (no text, no file) is skipped as empty, with no turn
   assert.deepEqual(calls.reacts, [["conv-msg:2", "remove", "⏳"]]);
 });
 
+// Only a 1:1 DM was acked under the old rule; an empty thread item from before 506 never had a ⏳ (spec-2 SQ4).
+test("506: an empty thread item queued before 506 is skipped with no reaction", async () => {
+  const { queue, consumer, calls } = await harness({
+    items: [baseItem("thread-comment:1", { kind: "thread", peerId: "thread:7", threadId: 7, content: "" })],
+  });
+  await drain(consumer);
+  assert.equal(queue.get("thread-comment:1").reason, "no-mention");
+  assert.deepEqual(calls.reacts, []);
+});
+
 test("506: a file-only DM message starts a turn", async () => {
   const { queue, consumer, calls } = await harness({
     classifyPeer: async () => "dm",
@@ -699,6 +709,8 @@ test("506: syncSkipReason keeps bot-sender, muted, backlog, stale and no-mention
   assert.equal(syncSkipReason({ ...empty, postedTs: SEC - 25 * 3600 }, T0, BOT), "stale");
   assert.equal(syncSkipReason({ ...empty, kind: "thread" }, T0, BOT), "no-mention");
   assert.equal(syncSkipReason({ ...empty, attachmentCount: 2 }, T0, BOT), null);
+  // Only a positive whole number is a file count (spec-2 SQ3).
+  for (const attachmentCount of ["2", -1, 1.5, true]) assert.equal(syncSkipReason({ ...empty, attachmentCount }, T0, BOT), "empty");
   assert.equal(syncSkipReason({ ...empty, content: "hi" }, T0, BOT), null);
 });
 
