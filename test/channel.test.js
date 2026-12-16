@@ -35,13 +35,15 @@ const LOCAL = {
     export async function monitorTwistProvider(opts) {
       const t = globalThis.__twist515;
       t.monitorCalls.push(opts);
+      t.loadsAtMonitorStart.push(t.cursorLoads.length);
       return { stop: () => { t.stops++; } };
     }`,
   "/src/state.js": `
     export function createCursorStore(path) {
       const t = globalThis.__twist515;
       t.cursorPaths.push(path);
-      const store = { load: async (now) => { t.cursorLoads.push(now); } };
+      // load finishes a tick later, so a start that doesn't await it reaches the monitor first.
+      const store = { load: async (now) => { await new Promise((r) => setImmediate(r)); t.cursorLoads.push(now); } };
       t.cursorStores.push(store);
       return store;
     }`,
@@ -82,7 +84,7 @@ function within(p, label, ms = 2000) {
 const CFG = { channels: { twist: { token: "tok-515", workspaceId: "11", botUserId: "22" } } };
 
 function setup() {
-  globalThis.__twist515 = { monitorCalls: [], stops: 0, cursorPaths: [], cursorLoads: [], cursorStores: [] };
+  globalThis.__twist515 = { monitorCalls: [], stops: 0, cursorPaths: [], cursorLoads: [], cursorStores: [], loadsAtMonitorStart: [] };
   runtime.setTwistRuntime({ logging: { getChildLogger: (b) => ({ bindings: b }) } });
   return globalThis.__twist515;
 }
@@ -121,6 +123,7 @@ test("515: startAccount starts the monitor, wires account status, and stops it o
   assert.equal(opts.cursors, t.cursorStores[0], "the monitor gets the cursor store");
   assert.equal(t.cursorLoads.length, 1, "the cursors are loaded once before the monitor starts");
   assert.equal(typeof t.cursorLoads[0], "number");
+  assert.deepEqual(t.loadsAtMonitorStart, [1], "the load finished before the monitor started");
   opts.statusSink({ running: true, lastStartAt: 5 });
   assert.deepEqual(statuses, [{ accountId: "default", running: true, lastStartAt: 5 }]);
   assert.equal(done, false, "pending while the monitor runs");

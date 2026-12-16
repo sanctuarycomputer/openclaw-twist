@@ -119,16 +119,18 @@ test("515: the scan throws on an SDK reference it can't read as a static import"
   }
 });
 
-test("515: the scan reads test and docs folders inside src, and leaves out only the top-level ones", () => {
+test("515: the scan reads .js, .mjs and .cjs files, test and docs folders inside src, and leaves out only the top-level ones", () => {
   const dir = mkdtempSync(join(tmpdir(), "twist-515-scan-"));
   try {
     for (const d of ["src/test", "src/docs", "test", "docs"]) mkdirSync(join(dir, d), { recursive: true });
     for (const d of ["test", "docs"]) writeFileSync(join(dir, d, "x.js"), 'import { a } from "openclaw/plugin-sdk/channel-lifecycle";\n');
     writeFileSync(join(dir, "src/test/y.js"), 'import { b } from "openclaw/plugin-sdk/channel-lifecycle";\n');
     writeFileSync(join(dir, "src/docs/z.js"), 'import { c } from "openclaw/plugin-sdk/channel-lifecycle";\n');
+    writeFileSync(join(dir, "src/m.mjs"), 'import { d } from "openclaw/plugin-sdk/channel-lifecycle";\n');
+    writeFileSync(join(dir, "src/c.cjs"), 'export { e } from "openclaw/plugin-sdk/channel-lifecycle";\n');
     assert.deepEqual(
       scanSdkImports(dir).map((i) => i.file),
-      ["src/docs/z.js", "src/test/y.js"],
+      ["src/c.cjs", "src/docs/z.js", "src/m.mjs", "src/test/y.js"],
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
