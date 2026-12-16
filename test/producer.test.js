@@ -1170,9 +1170,9 @@ for (const status of [403, 404, 410]) {
     const p = await w.start();
     w.twist.getThread = () => { throw http(status); };
     await p.poll();
+    assert.equal(p.queue.has("thread-comment:8007"), true, "the comments don't wait for the post");
     await w.pollFor(p, HOUR, 60_000);
     assert.deepEqual(w.posts, [7]);
-    assert.equal(p.queue.has("thread-comment:8007"), true);
     assert.equal(p.cursors.getCursor("threads", 7), 1);
     assert.deepEqual(w.logs, [`thread post fetch failed 7: TwistError: twist threads/getone: HTTP ${status} (not tried again: Twist won't give it)`]);
   });
