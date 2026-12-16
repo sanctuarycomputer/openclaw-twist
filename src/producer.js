@@ -351,7 +351,8 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
     /**
      * Sweep everything Twist reports unread. Once the signal fires, no further call starts and
      * the poll logs ONE line with the sweeps it left (the cut-off one included), not one per
-     * container. Their cursors have not moved, so the next poll or process picks them up.
+     * container. No cursor has moved past an unqueued message, so the next poll or process
+     * picks the rest up.
      * Out of time (the cycle deadline) also rejects, so an abandoned cycle does not go on to
      * claim work; a shutdown resolves, and the monitor is already stopped.
      */
