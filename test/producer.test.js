@@ -1022,6 +1022,15 @@ test("508: a real failure that lands as the signal fires keeps its own line besi
   assert.deepEqual(thread.logs, ["thread sweep 7 failed: Error: HTTP 500", `${SHUTDOWN}1 thread sweep left`]);
 });
 
+test("508: a real opening-post or mark-read failure keeps its own line, also as the signal fires", async () => {
+  const post = "thread post fetch failed 7: Error: HTTP 500";
+  const mark = "markThreadRead 7 failed: Error: HTTP 500";
+  const plain = await poll508(threadState(7), { failOn: ["getThread 7", "markThreadRead 7"] });
+  assert.deepEqual(plain.logs, [post, mark]);
+  const late = await poll508(threadState(7), { failOn: ["markThreadRead 7"], abortOn: (c) => c === "markThreadRead 7" });
+  assert.deepEqual(late.logs, [mark, `${SHUTDOWN}0 thread sweeps left`]);
+});
+
 test("508: a list that fails for another reason still rejects the poll, unlogged here, as before", async () => {
   for (const call of ["getUnreadConversations", "getUnreadThreads"]) {
     const r = await poll508(convState(1), { failOn: [call] });
