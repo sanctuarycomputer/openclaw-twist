@@ -13,7 +13,7 @@ import { clauseNames, parseDtsValueExports, scanSdkImports } from "./helpers/sdk
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FIXTURE = JSON.parse(readFileSync(new URL("./fixtures/plugin-sdk-exports.json", import.meta.url), "utf8"));
-const VERSIONS = ["2026.9.6", "2026.12.6"];
+const VERSIONS = ["2026.9.6", "2026.10.35", "2026.12.6"];
 
 /** Every import the version can't satisfy, as "file: specifier#name (why)". */
 function missing(imports, version) {

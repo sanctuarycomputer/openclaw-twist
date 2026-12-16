@@ -3,11 +3,9 @@
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createChatChannelPlugin } from "openclaw/plugin-sdk/channel-core";
-import {
-  runStoppablePassiveMonitor,
-  resolveLoggerBackedRuntime,
-} from "openclaw/plugin-sdk/extension-shared";
-import { createAccountStatusSink } from "openclaw/plugin-sdk/channel-lifecycle";
+import { resolveLoggerBackedRuntime } from "openclaw/plugin-sdk/extension-shared";
+import { createAccountStatusSink } from "openclaw/plugin-sdk/channel-outbound";
+import { runStoppableMonitor } from "./stoppable-monitor.js";
 import { getTwistRuntime } from "./runtime.js";
 import { twistConfigAdapter, resolveTwistAccount, resolveRequireMention } from "./config.js";
 import { twistOutbound } from "./outbound.js";
@@ -52,7 +50,7 @@ async function startTwistAccount(ctx) {
   const cursors = createCursorStore(STATE_FILE, { log: (m) => ctx.log?.info?.(`[${ctx.accountId}] twist: ${m}`) });
   await cursors.load(Date.now());
   ctx.log?.info?.(`[${ctx.accountId}] starting Twist poller (workspace ${account.workspaceId})`);
-  await runStoppablePassiveMonitor({
+  await runStoppableMonitor({
     abortSignal: ctx.abortSignal,
     start: async () =>
       monitorTwistProvider({
