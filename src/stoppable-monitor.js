@@ -19,4 +19,3 @@ export async function runStoppableMonitor({ abortSignal, start }) {
     monitor.stop();
   }
 }
-

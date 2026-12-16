@@ -1,7 +1,7 @@
 // twist-plugin-515: the channel's gateway.startAccount, end to end with the monitor faked.
 // openclaw isn't installed here, so channel.js loads under an in-thread loader hook (node:module
 // registerHooks, Node >=22.15; on older Node the file skips). The SDK stubs export only names
-// OpenClaw 2026.9.6 and 2026.12.6 both export (test/sdk-exports.test.js checks the real ones);
+// every OpenClaw version in the fixture exports (2026.9.6, 2026.10.35, 2026.12.6: sdk-exports.test.js);
 // any other openclaw specifier throws. ./monitor.js and ./state.js are faked too: the monitor
 // needs a live Twist account, and the cursor store would write the plugin's own .state folder.
 import test from "node:test";

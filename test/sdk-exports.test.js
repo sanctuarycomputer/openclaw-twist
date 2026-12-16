@@ -38,7 +38,7 @@ function missing(imports, version) {
   return out;
 }
 
-test("515: the fixture holds both versions, each with its exports map", () => {
+test("515: the fixture holds every version checked, each with its exports map", () => {
   for (const v of VERSIONS) {
     assert.ok(FIXTURE.versions[v], `fixture has ${v}`);
     assert.ok(FIXTURE.versions[v].exports.includes("./plugin-sdk/channel-core"), `${v} exports channel-core`);
