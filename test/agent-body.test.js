@@ -83,6 +83,12 @@ test("506: fileOnlyBody says in fixed words that the message has no text, how ma
   assert.equal(fileOnlyBody({ count: 1, kind: "dm", conversationId: 77, messageId: "501 https://x" }), plain);
   assert.equal(fileOnlyBody({ count: 1, kind: "thread", threadId: "7 https://x", messageId: "88" }), plain);
   assert.equal(fileOnlyBody({ count: 1, kind: "thread", threadId: 7 }), plain);
+  // Digits with text before them, or on another line, are not an id (task-2 T2-1).
+  assert.equal(fileOnlyBody({ count: 1, kind: "dm", conversationId: "https://x/77", messageId: "501" }), plain);
+  assert.equal(fileOnlyBody({ count: 1, kind: "dm", conversationId: "77\nhttps://x", messageId: "501" }), plain);
+  assert.equal(fileOnlyBody({ count: 1, kind: "dm", conversationId: 77, messageId: "https://x\n501" }), plain);
+  // A count that is not a positive whole number never prints (task-2 T2-3).
+  for (const count of ["2; see https://x", 0, -1, 1.5, undefined]) assert.equal(fileOnlyBody({ count, kind: "dm" }), plain);
   // A thread message names its thread, never a conversation id it may also carry.
   assert.equal(
     fileOnlyBody({ count: 1, kind: "thread", threadId: 7, conversationId: 77, messageId: "88" }),

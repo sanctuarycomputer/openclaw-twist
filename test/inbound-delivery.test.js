@@ -105,6 +105,14 @@ test("506: a file-only DM (no text, 2 files) is dispatched with the fixed file-o
   assert.deepEqual({ Body, BodyForAgent, RawBody, CommandBody }, { Body: FILE_ONLY_2, BodyForAgent: FILE_ONLY_2, RawBody: FILE_ONLY_2, CommandBody: FILE_ONLY_2 });
 });
 
+test("506: a file-only DM with one file gets the singular note", { skip }, async () => {
+  const { captured } = await runDm({ text: "", attachmentCount: 1, messageId: "501" });
+  assert.equal(
+    captured?.ctxPayload.BodyForAgent,
+    "[This message has no text, only 1 attached file (Twist conversation 77, message 501). Read the attachment as TOOLS.md says before answering.]",
+  );
+});
+
 test("506: text that cleans to nothing but a file counts as file-only", { skip }, async () => {
   const { captured } = await runDm({ text: "  \n ", attachmentCount: 2, messageId: "501" });
   assert.equal(captured?.ctxPayload.BodyForAgent, FILE_ONLY_2);

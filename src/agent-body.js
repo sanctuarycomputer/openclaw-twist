@@ -67,9 +67,12 @@ export function buildInboundBodies({ message, rawBody, fromLabel, timestamp, bui
  * user chose (a file name, a link) can enter it. The ids let the agent load the message with twist-ai.
  */
 export function fileOnlyBody({ count, kind, conversationId, threadId, messageId }) {
+  // The count prints as given only when it is a positive whole number; anything else reads as 1, so no other
+  // value can enter the note (task-2 T2-3).
+  const n = Number.isInteger(count) && count > 0 ? count : 1;
   const digits = (v) => /^\d+$/.test(String(v ?? ""));
   const container = kind === "thread" ? ["thread", threadId] : ["conversation", conversationId];
   const where = digits(container[1]) && digits(messageId) ? ` (Twist ${container[0]} ${container[1]}, message ${messageId})` : "";
-  const s = count === 1 ? "" : "s";
-  return `[This message has no text, only ${count} attached file${s}${where}. Read the attachment${s} as TOOLS.md says before answering.]`;
+  const s = n === 1 ? "" : "s";
+  return `[This message has no text, only ${n} attached file${s}${where}. Read the attachment${s} as TOOLS.md says before answering.]`;
 }
