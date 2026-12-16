@@ -895,6 +895,7 @@ async function poll508(state, opts = {}, stores) {
   const producer = createProducer({
     client, ...stores, botUserId: BOT, freshSinceTs: FRESH_TS, now: () => NOW_MS,
     log: (m) => logs.push(m), abortSignal: controller.signal,
+    fastAck: async (item, signal) => opts.fastAck?.(item, signal, controller),
   });
   let error = null;
   await producer.pollOnce().catch((err) => { error = err; });
@@ -971,6 +972,23 @@ test("508: a mark-read cut off adds no line of its own, and that thread's messag
   assert.equal(cut.queue.has("thread-comment:8007"), true);
 });
 
+test("508: a fast-ack cut off adds no line of its own, and its message is already queued", async () => {
+  // As the monitor's fastAck does when its participant lookup is cut off: it rejects with the signal's reason.
+  const acked = [];
+  const cut = await poll508(convState(1, 2), {
+    fastAck: async (item, signal, controller) => {
+      acked.push(item.id);
+      controller.abort();
+      throw signal.reason;
+    },
+  });
+  assert.deepEqual(acked, ["conv-msg:5001"]);
+  assert.equal(cut.calls.at(-1), "getConversationMessages 1");
+  assert.deepEqual(cut.logs, [`${SHUTDOWN}1 conversation sweep left, unread threads not read`]);
+  assert.equal(cut.queue.has("conv-msg:5001"), true);
+  assert.equal(cut.cursors.getCursor("conversations", 1), 3);
+});
+
 test("508: a signal that fires before or during the unread lists ends the poll with one line", async () => {
   const state = { ...convState(1), ...threadState(7) };
   const before = await poll508(state, { abortedAtStart: true });
@@ -1024,4 +1042,15 @@ test("508: a poll that runs out of time says TimeoutError, never shutdown, and s
   const threads = await poll508(threadState(7, 8), { reason, abortOn: (c) => c === "getThreadComments 7" });
   assert.deepEqual(threads.logs, [`${TIMED_OUT}2 thread sweeps left`]);
   assert.equal(threads.error, reason);
+});
+
+test("508: a poll that runs out of time before or during the unread lists says so too, and still rejects", async () => {
+  const reason = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const before = await poll508(convState(1), { reason, abortedAtStart: true });
+  const convs = await poll508(convState(1), { reason, abortOn: (c) => c === "getUnreadConversations" });
+  const threads = await poll508(convState(1), { reason, abortOn: (c) => c === "getUnreadThreads" });
+  assert.deepEqual(before.logs, [`${TIMED_OUT}unread conversations and threads not read`]);
+  assert.deepEqual(convs.logs, [`${TIMED_OUT}unread conversations and threads not read`]);
+  assert.deepEqual(threads.logs, [`${TIMED_OUT}0 conversation sweeps left, unread threads not read`]);
+  for (const [name, r] of Object.entries({ before, convs, threads })) assert.equal(r.error, reason, name);
 });
