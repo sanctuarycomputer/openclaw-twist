@@ -195,7 +195,7 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
 
   /**
    * Is this item plausibly already wearing an ingestion-time ⏳? Mirrors the producer's
-   * fast-ack rule (any @mention, or any message in a 1:1 DM; never backlog). A skip is the
+   * fast-ack rule (any @mention, or any message in a 1:1 DM with text or a file; never backlog). A skip is the
    * one terminal outcome with no reaction step of its own, so without this a mention that is
    * acked at ingestion and then DENIED (or skipped as stale) would wear "seen, working on
    * it" forever.

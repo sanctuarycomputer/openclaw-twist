@@ -38,14 +38,14 @@ function baseItem(id, over = {}) {
     firstSightBacklog: false, state: "queued", attempts: 0, nextAttemptAt: 0, enqueuedAt: T0, ...over,
   };
 }
-async function harness({ items = [], clock = { t: T0 }, runTurn, probe, classifyPeer, admission, queue: sharedQueue, inFlight, calls: sharedCalls, isBotSender, isMuted, loopBreaker } = {}) {
+async function harness({ items = [], clock = { t: T0 }, runTurn, probe, classifyPeer, admission, queue: sharedQueue, inFlight, calls: sharedCalls, isBotSender, isMuted, loopBreaker, log } = {}) {
   const dir = tempDir("twistc-");
   const queue = sharedQueue ?? createQueueStore(join(dir, "queue.json"));
   if (!sharedQueue) await queue.load();
   await queue.enqueueAll(items, clock.t);
   const calls = sharedCalls ?? { turns: [], reacts: [], alerts: [], replies: [] };
   const consumer = createConsumer({
-    queue, botUserId: BOT, now: () => clock.t, log: () => {},
+    queue, botUserId: BOT, now: () => clock.t, log: log ?? (() => {}),
     ...(inFlight ? { inFlight } : {}),
     ...(isBotSender ? { isBotSender } : {}),
     ...(isMuted ? { isMuted } : {}),
@@ -683,11 +683,27 @@ test("506: an empty message (no text, no file) is skipped as empty, with no turn
 // Only a 1:1 DM was acked under the old rule; an empty thread item from before 506 never had a ⏳ (spec-2 SQ4).
 test("506: an empty thread item queued before 506 is skipped with no reaction", async () => {
   const { queue, consumer, calls } = await harness({
-    items: [baseItem("thread-comment:1", { kind: "thread", peerId: "thread:7", threadId: 7, content: "" })],
+    items: [
+      baseItem("thread-comment:1", { kind: "thread", peerId: "thread:7", threadId: 7, content: "" }),
+      // A thread's opening post too (task-3 T3-2): only a 1:1 DM was acked under the old rule.
+      baseItem("thread-post:8", { kind: "thread-post", peerId: "thread:8", threadId: 8, content: "" }),
+    ],
   });
   await drain(consumer);
   assert.equal(queue.get("thread-comment:1").reason, "no-mention");
+  assert.equal(queue.get("thread-post:8").reason, "no-mention");
   assert.deepEqual(calls.reacts, []);
+});
+
+test("506: an empty skip is logged like every skip", async () => {
+  const lines = [];
+  const { consumer } = await harness({
+    classifyPeer: async () => "dm",
+    log: (m) => lines.push(m),
+    items: [baseItem("conv-msg:1", { content: "", attachmentCount: 0 })],
+  });
+  await drain(consumer);
+  assert.ok(lines.includes("skip conv-msg:1 (conv:1): empty"), lines.join("\n"));
 });
 
 test("506: a file-only DM message starts a turn", async () => {
