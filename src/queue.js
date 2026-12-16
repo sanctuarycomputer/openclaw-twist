@@ -14,8 +14,18 @@ const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000;
 let tmpCounter = 0;
 const tmpName = (filePath) => `${filePath}.${process.pid}.${tmpCounter++}.tmp`;
 
+/** The pending opening posts of a queue file: a missing or damaged field, or record, reads as none. */
+function readPendingPosts(field) {
+  if (!field || typeof field !== "object" || Array.isArray(field)) return {};
+  const sound = ([id, p]) => Number(id) > 0 && String(Number(id)) === id && [p?.since, p?.nextAt, p?.freshSinceTs].every(Number.isFinite);
+  return Object.fromEntries(Object.entries(field).filter(sound));
+}
+
 export function createQueueStore(filePath, { log } = {}) {
-  let data = { items: {}, tombstones: [] };
+  // pendingPosts: threads whose opening post is still to be read (PendingPost in producer.js). They live
+  // here, not beside the cursors, because an in-process restart shares this store (monitor.js), so no
+  // second store can drop or revive one.
+  let data = { items: {}, tombstones: [], pendingPosts: {} };
   let tombstoneSet = new Set();
   let loaded = false;
   let writeChain = Promise.resolve();
@@ -40,7 +50,7 @@ export function createQueueStore(filePath, { log } = {}) {
       try {
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("queue file is not an object");
-        data = { items: parsed.items ?? {}, tombstones: parsed.tombstones ?? [] };
+        data = { items: parsed.items ?? {}, tombstones: parsed.tombstones ?? [], pendingPosts: readPendingPosts(parsed.pendingPosts) };
       } catch (err) {
         // The file exists but is unreadable — e.g. half-written before a hard crash, or
         // hand-edited. Throwing here would boot-loop the account forever, so quarantine it
@@ -53,7 +63,7 @@ export function createQueueStore(filePath, { log } = {}) {
         } catch (renameErr) {
           log?.(`queue store at ${filePath} is corrupt (${String(err)}) and could not be quarantined (${String(renameErr)}) — starting empty; it will be overwritten on the next write`);
         }
-        data = { items: {}, tombstones: [] };
+        data = { items: {}, tombstones: [], pendingPosts: {} };
       }
     }
     tombstoneSet = new Set(data.tombstones);
@@ -110,7 +120,11 @@ export function createQueueStore(filePath, { log } = {}) {
     whenPersisted: () => lastPersist,
     has: (id) => (ensure(), id in data.items || tombstoneSet.has(id)),
     get: (id) => (ensure(), data.items[id]),
-    async enqueueAll(items, now) {
+    /**
+     * @param {{threadId: number|string, post: object|null}} [pendingPost] the thread's opening post still to be
+     *   read, or null for none any more. In the same write as the items, so a crash never keeps one without the other.
+     */
+    async enqueueAll(items, now, pendingPost) {
       ensure();
       let added = 0;
       for (const it of items) {
@@ -118,7 +132,15 @@ export function createQueueStore(filePath, { log } = {}) {
         data.items[it.id] = { ...it, state: "queued", attempts: it.attempts ?? 0, nextAttemptAt: it.nextAttemptAt ?? 0, enqueuedAt: it.enqueuedAt ?? now };
         added++;
       }
-      if (added) await persist();
+      let changed = added > 0;
+      if (pendingPost?.post) {
+        data.pendingPosts[pendingPost.threadId] = pendingPost.post;
+        changed = true;
+      } else if (pendingPost && pendingPost.threadId in data.pendingPosts) {
+        delete data.pendingPosts[pendingPost.threadId];
+        changed = true;
+      }
+      if (changed) await persist();
       return added;
     },
     async transition(id, patch, now) {
@@ -130,6 +152,14 @@ export function createQueueStore(filePath, { log } = {}) {
       data.items[id] = next;
       await persist();
       return next;
+    },
+    getPendingPost: (threadId) => (ensure(), data.pendingPosts[threadId]),
+    pendingPostCount: () => (ensure(), Object.keys(data.pendingPosts).length),
+    /** @returns {number[]} threads whose opening post may be tried again at `now`, longest due first */
+    duePosts(now) {
+      ensure();
+      const due = Object.entries(data.pendingPosts).filter(([, p]) => p.nextAt <= now);
+      return due.sort(([, x], [, y]) => x.nextAt - y.nextAt).map(([id]) => Number(id));
     },
     itemsInState: (state) => (ensure(), Object.values(data.items).filter((i) => i.state === state)),
     nonTerminalCount: () => (ensure(), Object.values(data.items).filter((i) => !TERMINAL.has(i.state)).length),

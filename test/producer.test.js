@@ -1130,7 +1130,7 @@ function world522(state) {
       client, ...wrap(stores), botUserId: BOT, freshSinceTs, now: () => w.clock.now, log: (m) => w.logs.push(m),
       fastAck: async (item) => { w.acked.push(item.id); }, ...deps,
     });
-    return { ...stores, poll: () => producer.pollOnce() };
+    return { ...stores, poll: () => producer.pollOnce(), sweep: (hint) => producer.sweepContainer(hint) };
   };
   /** Polls every `step` ms until `for` ms have passed. */
   w.pollFor = async (p, ms, step = 5_000) => {
@@ -1354,6 +1354,37 @@ test("522: a retry ends when Twist's answer is empty, or the post is a bot's or 
     assert.equal(p.queue.pendingPostCount(), 0, name);
   }
   assert.deepEqual(dropped, ["thread-post:7", "thread-post:7"]);
+});
+
+test("522: the reasons to give up come in order: gone, then backlog, then 100 waiting", async () => {
+  const state = threadState(7);
+  state.threadComments[7][0].posted_ts = FRESH_TS - 4000;
+  const gone = world522(state);
+  gone.twist.getThread = () => { throw http(404); };
+  await (await gone.start()).poll();
+  assert.deepEqual(gone.logs, ["thread post fetch failed 7: TwistError: twist threads/getone: HTTP 404 (not tried again: Twist won't give it)"]);
+
+  const full = world522(state);
+  full.twist.getThread = PASSING["an HTTP 500"];
+  const p = await full.start();
+  for (let id = 101; id <= 100 + WAITING_AT_MOST; id++) {
+    await p.queue.enqueueAll([], NOW_MS, { threadId: id, post: { channelId: 3, freshSinceTs: FRESH_TS, since: NOW_MS, nextAt: NOW_MS + HOUR } });
+  }
+  await p.poll();
+  assert.deepEqual(full.logs, ["thread post fetch failed 7: TwistError: twist threads/getone: HTTP 500 (not tried again: the thread is backlog)"]);
+});
+
+test("522: a webhook hint sweep makes no retry", async () => {
+  const state = threadState(7);
+  const w = world522(state);
+  const p = await w.start();
+  w.twist.getThread = PASSING["an HTTP 500"];
+  await p.poll();
+  delete w.twist.getThread;
+  w.clock.now += 60_000;
+  assert.deepEqual(await p.sweep({ kind: "thread", id: 7 }), { swept: true });
+  assert.equal(p.queue.has("thread-post:7"), false);
+  assert.equal(p.queue.pendingPostCount(), 1, "the poll keeps the retry");
 });
 
 test("522: a retry in the next process queues only the post: what was answered stays answered", async () => {
