@@ -105,7 +105,7 @@ function sourceFiles(dir, out = [], top = true) {
  * test, docs, .state and .git folders and every node_modules left out). It throws, so no
  * reference goes unchecked, on: a quoted `openclaw/…` specifier that isn't a static
  * `import … from` / `export … from` (a side-effect import, a dynamic import(), a require); any
- * other text `plugin-sdk` (a specifier built by joining strings); and an `import(` or
+ * other string holding `plugin-sdk` (a specifier built by joining strings); and an `import(` or
  * `require(` whose argument isn't a quoted relative or `node:` path. A specifier computed
  * some other way (from a variable holding neither word) is beyond a source read.
  * @param {string} root the plugin's folder
@@ -126,8 +126,8 @@ export function scanSdkImports(root) {
     }
     const quoted = [...src.matchAll(/["'`]openclaw\//g)].length;
     if (quoted !== n) throw new Error(`${rel}: ${quoted} quoted openclaw/ specifiers, ${n} read as static imports`);
-    const sdkText = [...src.matchAll(/plugin-sdk/g)].length;
-    if (sdkText !== n) throw new Error(`${rel}: ${sdkText} mentions of plugin-sdk, ${n} read as static imports`);
+    const sdkText = [...src.matchAll(/["'`][^"'`\n]*plugin-sdk/g)].length;
+    if (sdkText !== n) throw new Error(`${rel}: ${sdkText} quoted strings holding plugin-sdk, ${n} read as static imports`);
     for (const m of src.matchAll(/\b(?:import|require)\s*\(\s*([^)]{0,40})/g))
       if (!/^["'`](?:\.\.?\/|node:)/.test(m[1]))
         throw new Error(`${rel}: an import() or require() of something other than a relative or node: path: ${m[0].slice(0, 60)}`);

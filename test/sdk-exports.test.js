@@ -107,7 +107,7 @@ test("515: the scan throws on an SDK reference it can't read as a static import"
     writeFileSync(join(dir, "src/b.js"), 'const m = await import("openclaw/plugin-sdk/channel-lifecycle");\n');
     assert.throws(() => scanSdkImports(dir), /src\/b\.js: 1 quoted openclaw\/ specifiers, 0 read as static imports/);
     writeFileSync(join(dir, "src/b.js"), 'const s = "open" + "claw/plugin-sdk/channel-lifecycle";\n');
-    assert.throws(() => scanSdkImports(dir), /src\/b\.js: 1 mentions of plugin-sdk, 0 read as static imports/);
+    assert.throws(() => scanSdkImports(dir), /src\/b\.js: 1 quoted strings holding plugin-sdk, 0 read as static imports/);
     writeFileSync(join(dir, "src/b.js"), "const m = await import(name);\n");
     assert.throws(() => scanSdkImports(dir), /src\/b\.js: an import\(\) or require\(\) of something other than a relative or node: path/);
     writeFileSync(join(dir, "src/b.js"), '/** @type {typeof import("./a.js")} */\nexport const y = 1;\n');
