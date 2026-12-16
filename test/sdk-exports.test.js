@@ -106,10 +106,30 @@ test("515: the scan throws on an SDK reference it can't read as a static import"
     writeFileSync(join(dir, "src/a.js"), 'import { x } from "openclaw/plugin-sdk/channel-core";\n');
     writeFileSync(join(dir, "src/b.js"), 'const m = await import("openclaw/plugin-sdk/channel-lifecycle");\n');
     assert.throws(() => scanSdkImports(dir), /src\/b\.js: 1 quoted openclaw\/ specifiers, 0 read as static imports/);
-    writeFileSync(join(dir, "src/b.js"), "export const y = 1;\n");
+    writeFileSync(join(dir, "src/b.js"), 'const s = "open" + "claw/plugin-sdk/channel-lifecycle";\n');
+    assert.throws(() => scanSdkImports(dir), /src\/b\.js: 1 mentions of plugin-sdk, 0 read as static imports/);
+    writeFileSync(join(dir, "src/b.js"), "const m = await import(name);\n");
+    assert.throws(() => scanSdkImports(dir), /src\/b\.js: an import\(\) or require\(\) of something other than a relative or node: path/);
+    writeFileSync(join(dir, "src/b.js"), '/** @type {typeof import("./a.js")} */\nexport const y = 1;\n');
     assert.deepEqual(scanSdkImports(dir), [
       { file: "src/a.js", specifier: "openclaw/plugin-sdk/channel-core", key: "./plugin-sdk/channel-core", names: ["x"] },
     ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("515: the scan reads test and docs folders inside src, and leaves out only the top-level ones", () => {
+  const dir = mkdtempSync(join(tmpdir(), "twist-515-scan-"));
+  try {
+    for (const d of ["src/test", "src/docs", "test", "docs"]) mkdirSync(join(dir, d), { recursive: true });
+    for (const d of ["test", "docs"]) writeFileSync(join(dir, d, "x.js"), 'import { a } from "openclaw/plugin-sdk/channel-lifecycle";\n');
+    writeFileSync(join(dir, "src/test/y.js"), 'import { b } from "openclaw/plugin-sdk/channel-lifecycle";\n');
+    writeFileSync(join(dir, "src/docs/z.js"), 'import { c } from "openclaw/plugin-sdk/channel-lifecycle";\n');
+    assert.deepEqual(
+      scanSdkImports(dir).map((i) => i.file),
+      ["src/docs/z.js", "src/test/y.js"],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -39,8 +39,11 @@ const LOCAL = {
     }`,
   "/src/state.js": `
     export function createCursorStore(path) {
-      globalThis.__twist515.cursorPaths.push(path);
-      return { load: async () => {} };
+      const t = globalThis.__twist515;
+      t.cursorPaths.push(path);
+      const store = { load: async (now) => { t.cursorLoads.push(now); } };
+      t.cursorStores.push(store);
+      return store;
     }`,
 };
 
@@ -67,10 +70,19 @@ if (canHook) {
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
+
+/** `p`, or a rejection naming `label` after `ms`: a wait that never ends fails here, not the whole run. */
+function within(p, label, ms = 2000) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: still pending after ${ms} ms`)), ms);
+  });
+  return Promise.race([p, limit]).finally(() => clearTimeout(timer));
+}
 const CFG = { channels: { twist: { token: "tok-515", workspaceId: "11", botUserId: "22" } } };
 
 function setup() {
-  globalThis.__twist515 = { monitorCalls: [], stops: 0, cursorPaths: [] };
+  globalThis.__twist515 = { monitorCalls: [], stops: 0, cursorPaths: [], cursorLoads: [], cursorStores: [] };
   runtime.setTwistRuntime({ logging: { getChildLogger: (b) => ({ bindings: b }) } });
   return globalThis.__twist515;
 }
@@ -106,12 +118,15 @@ test("515: startAccount starts the monitor, wires account status, and stops it o
   assert.match(opts.queuePath, /[/\\]\.state[/\\]queue\.json$/);
   assert.match(opts.tracePath, /[/\\]\.state[/\\]webhook-trace\.jsonl$/);
   assert.match(t.cursorPaths[0], /[/\\]\.state[/\\]cursors\.json$/);
+  assert.equal(opts.cursors, t.cursorStores[0], "the monitor gets the cursor store");
+  assert.equal(t.cursorLoads.length, 1, "the cursors are loaded once before the monitor starts");
+  assert.equal(typeof t.cursorLoads[0], "number");
   opts.statusSink({ running: true, lastStartAt: 5 });
   assert.deepEqual(statuses, [{ accountId: "default", running: true, lastStartAt: 5 }]);
   assert.equal(done, false, "pending while the monitor runs");
   assert.equal(t.stops, 0);
   ac.abort();
-  await run;
+  await within(run, "the channel run after abort");
   assert.equal(t.stops, 1);
 });
 
@@ -122,7 +137,7 @@ test("515: with no setStatus the monitor gets no status sink", { skip }, async (
   await tick();
   assert.equal(t.monitorCalls[0].statusSink, undefined);
   ac.abort();
-  await run;
+  await within(run, "the channel run after abort");
   assert.equal(t.stops, 1);
 });
 
@@ -135,7 +150,10 @@ test("515: an unconfigured account is refused before the monitor starts", { skip
   }
   try {
     const { ctx } = ctxFor({ cfg: { channels: { twist: {} } } });
-    await assert.rejects(channel.twistPlugin.base.gateway.startAccount(ctx), /Twist is not configured for "default"/);
+    await assert.rejects(
+      within(channel.twistPlugin.base.gateway.startAccount(ctx), "the unconfigured start"),
+      /Twist is not configured for "default"/,
+    );
     assert.equal(t.monitorCalls.length, 0);
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;

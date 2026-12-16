@@ -7,6 +7,15 @@ import { runStoppableMonitor } from "../src/stoppable-monitor.js";
 
 const tick = () => new Promise((r) => setImmediate(r));
 
+/** `p`, or a rejection naming `label` after `ms`: a wait that never ends fails here, not the whole run. */
+function within(p, label, ms = 2000) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: still pending after ${ms} ms`)), ms);
+  });
+  return Promise.race([p, limit]).finally(() => clearTimeout(timer));
+}
+
 /** A monitor whose start() resolves when `release()` is called, counting stop() calls. */
 function fakeMonitor() {
   const calls = { start: 0, stop: 0 };
@@ -72,7 +81,7 @@ test("515: a signal already aborted at the call still starts, then stops once", 
   ac.abort();
   const m = fakeMonitor();
   m.release();
-  await runStoppableMonitor({ abortSignal: ac.signal, start: m.start });
+  await within(runStoppableMonitor({ abortSignal: ac.signal, start: m.start }), "an already-aborted run");
   assert.deepEqual(m.calls, { start: 1, stop: 1 });
 });
 
@@ -85,7 +94,7 @@ test("515: a second abort does not stop the monitor again", async () => {
   ac.abort();
   ac.abort();
   ac.signal.dispatchEvent(new Event("abort"));
-  await run;
+  await within(run, "the aborted run");
   await tick();
   assert.equal(m.calls.stop, 1);
 });
@@ -94,13 +103,62 @@ test("515: a start that fails rejects with its error, without waiting for an abo
   const ac = new AbortController();
   const err = new Error("no token");
   await assert.rejects(
-    runStoppableMonitor({
-      abortSignal: ac.signal,
-      start: async () => {
-        throw err;
-      },
-    }),
+    within(
+      runStoppableMonitor({
+        abortSignal: ac.signal,
+        start: async () => {
+          throw err;
+        },
+      }),
+      "the failed start",
+    ),
     (e) => e === err,
   );
   assert.equal(ac.signal.aborted, false, "rejected before any abort");
+});
+
+test("515: with no abort signal the monitor runs on and is never stopped, as at 2026.9.6", async () => {
+  const m = fakeMonitor();
+  m.release();
+  const run = watch(runStoppableMonitor({ abortSignal: undefined, start: m.start }));
+  await tick();
+  await tick();
+  assert.equal(m.calls.start, 1);
+  assert.equal(run.error, undefined, "no error");
+  assert.equal(run.settled, false, "still pending");
+  assert.equal(m.calls.stop, 0);
+});
+
+test("515: a stop() that throws rejects the run with its error", async () => {
+  const ac = new AbortController();
+  const err = new Error("stop failed");
+  const run = runStoppableMonitor({
+    abortSignal: ac.signal,
+    start: async () => ({
+      stop: () => {
+        throw err;
+      },
+    }),
+  });
+  await tick();
+  ac.abort();
+  await assert.rejects(within(run, "the run whose stop throws"), (e) => e === err);
+});
+
+test("515: the run does not wait on what stop() returns", async () => {
+  const ac = new AbortController();
+  let stops = 0;
+  const run = runStoppableMonitor({
+    abortSignal: ac.signal,
+    start: async () => ({
+      stop: () => {
+        stops++;
+        return new Promise(() => {});
+      },
+    }),
+  });
+  await tick();
+  ac.abort();
+  await within(run, "the run whose stop never settles");
+  assert.equal(stops, 1);
 });

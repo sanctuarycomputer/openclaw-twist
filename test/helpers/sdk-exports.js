@@ -87,22 +87,27 @@ export function clauseNames(clause) {
   return out;
 }
 
-const SKIP_DIRS = new Set(["test", "node_modules", ".git", ".state", "docs"]);
+// Left out only at the plugin's top level: a `test` or `docs` folder inside src/ is still read.
+const SKIP_TOP = new Set(["test", "node_modules", ".git", ".state", "docs"]);
 
-function sourceFiles(dir, out = []) {
+function sourceFiles(dir, out = [], top = true) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (e.isDirectory()) {
-      if (!SKIP_DIRS.has(e.name)) sourceFiles(join(dir, e.name), out);
+      if (e.name === "node_modules" || (top && SKIP_TOP.has(e.name))) continue;
+      sourceFiles(join(dir, e.name), out, false);
     } else if (/\.(?:m|c)?js$/.test(e.name)) out.push(join(dir, e.name));
   }
   return out.sort();
 }
 
 /**
- * Every `openclaw/plugin-sdk` import and re-export in the plugin's own source (tests, docs
- * and node_modules left out). A quoted `openclaw/…` specifier that isn't a static
- * `import … from` / `export … from` (a side-effect import, a dynamic import(), a require)
- * throws, so no reference goes unchecked.
+ * Every `openclaw/plugin-sdk` import and re-export in the plugin's own source (the top-level
+ * test, docs, .state and .git folders and every node_modules left out). It throws, so no
+ * reference goes unchecked, on: a quoted `openclaw/…` specifier that isn't a static
+ * `import … from` / `export … from` (a side-effect import, a dynamic import(), a require); any
+ * other text `plugin-sdk` (a specifier built by joining strings); and an `import(` or
+ * `require(` whose argument isn't a quoted relative or `node:` path. A specifier computed
+ * some other way (from a variable holding neither word) is beyond a source read.
  * @param {string} root the plugin's folder
  * @returns {{file: string, specifier: string, key: string, names: string[]}[]}
  */
@@ -121,6 +126,11 @@ export function scanSdkImports(root) {
     }
     const quoted = [...src.matchAll(/["'`]openclaw\//g)].length;
     if (quoted !== n) throw new Error(`${rel}: ${quoted} quoted openclaw/ specifiers, ${n} read as static imports`);
+    const sdkText = [...src.matchAll(/plugin-sdk/g)].length;
+    if (sdkText !== n) throw new Error(`${rel}: ${sdkText} mentions of plugin-sdk, ${n} read as static imports`);
+    for (const m of src.matchAll(/\b(?:import|require)\s*\(\s*([^)]{0,40})/g))
+      if (!/^["'`](?:\.\.?\/|node:)/.test(m[1]))
+        throw new Error(`${rel}: an import() or require() of something other than a relative or node: path: ${m[0].slice(0, 60)}`);
   }
   return found;
 }
