@@ -1372,6 +1372,14 @@ test("522: the reasons to give up come in order: gone, then backlog, then 100 wa
   }
   await p.poll();
   assert.deepEqual(full.logs, ["thread post fetch failed 7: TwistError: twist threads/getone: HTTP 500 (not tried again: the thread is backlog)"]);
+
+  const late = world522(threadState(7));
+  late.twist.getThread = PASSING["an HTTP 500"];
+  await (await late.start()).poll();
+  late.twist.getThread = () => { throw http(404); };
+  late.clock.now += 25 * HOUR;
+  await (await late.start()).poll();
+  assert.equal(late.logs.at(-1), "thread post fetch failed 7: TwistError: twist threads/getone: HTTP 404 (not tried again: Twist won't give it)", "gone before 24 h of tries");
 });
 
 test("522: a webhook hint sweep makes no retry", async () => {

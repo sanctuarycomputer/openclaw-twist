@@ -215,7 +215,8 @@ test("522: a pending opening post survives a restart, is due from its time on, a
 
 test("522: a missing or damaged pendingPosts field, or record, reads as none and the queue still loads", async () => {
   const { since, ...noSince } = POST;
-  const damaged = [undefined, null, "x", 5, [POST], { 7: null }, { 7: "x" }, { 7: noSince }, { 7: { ...POST, nextAt: "soon" } }, { seven: POST }, { "07": POST }, { "7.0": POST }];
+  const { freshSinceTs, ...noFresh } = POST;
+  const damaged = [undefined, null, "x", 5, [POST], { 7: null }, { 7: "x" }, { 7: noSince }, { 7: { ...POST, nextAt: "soon" } }, { seven: POST }, { "07": POST }, { "7.0": POST }, { 0: POST }, { "-7": POST }, { 7: noFresh }];
   for (const pendingPosts of damaged) {
     const label = JSON.stringify(pendingPosts);
     const { path, dir } = freshStore();
