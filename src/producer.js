@@ -2,6 +2,7 @@
 // guards (self posts, posts by other bots — see bot-senders.js — and muted peers, mutes.js).
 // Cursor = refetch bound only. Invariant: cursor advances only after the
 // enqueue batch is durably persisted, so nothing below a cursor is un-enqueued.
+import { composeCycleSignal } from "./cycle.js";
 import { newInboundItems, advanceCursor } from "./routing.js";
 
 const ITEM_FETCH_LIMIT = 30;
@@ -9,6 +10,29 @@ const ITEM_FETCH_LIMIT = 30;
 // lossy: the cursor only ever advances over batches we actually fetched and enqueued, so
 // the next poll resumes exactly where this one stopped.
 export const MAX_PAGES_PER_POLL = 10;
+
+// A thread's opening post whose fetch failed is tried again by later polls: at the next one, then
+// after waiting as long again as it has already waited, at most POST_RETRY_MAX_WAIT_MS. The last try
+// comes 24 h after the first; the consumer answers nothing older (REPLAY_HORIZON_MS).
+const POST_RETRY_FOR_MS = 24 * 3600 * 1000;
+const POST_RETRY_MAX_WAIT_MS = 15 * 60 * 1000;
+// Bounds after an outage: posts remembered at once, and tries in one poll (the rest wait for the next).
+const MAX_PENDING_POSTS = 100;
+const MAX_POST_RETRIES_PER_POLL = 3;
+// The post's own time limit, well inside the cycle's: a fetch that hangs must not hold back the
+// thread's comments. Room for the client's 1 + 2 + 4 s of retries.
+const POST_TIMEOUT_MS = 15_000;
+// Not readable, not found, gone: trying again can't help.
+const POST_GONE = new Set([403, 404, 410]);
+
+/**
+ * An opening post still to be read (kept in the queue store).
+ * @typedef {object} PendingPost
+ * @property {number|string} [channelId]
+ * @property {number} freshSinceTs  the fresh-or-backlog line (seconds) when the thread was first seen
+ * @property {number} since   first failure, epoch ms
+ * @property {number} nextAt  not tried again before this, epoch ms
+ */
 
 // Twist puts link previews in `attachments` too, so only files count (entries with
 // file_name and file_size); a number only, so queue.json never holds a file name or link.
@@ -37,7 +61,7 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
   // reason), not a failure that happened to land after the signal fired.
   const isCutOff = (err) => abortSignal?.aborted === true && err === abortSignal.reason;
 
-  const isBacklog = (firstSight, postedTs) => firstSight && !(typeof postedTs === "number" && postedTs >= freshSinceTs);
+  const isBacklog = (firstSight, postedTs, freshSince) => firstSight && !(typeof postedTs === "number" && postedTs >= freshSince);
 
   /**
    * Persist a batch, THEN ack it. Durability first, always: an ack is cosmetic, but a ⏳ on
@@ -55,8 +79,10 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
    * the loop is serial it also checks the abort signal between acks: on shutdown the items
    * are already durable, so the remaining (purely cosmetic) reactions are worth abandoning
    * rather than holding the process open for.
+   *
+   * `pendingPost` (a thread sweep's opening post, see readOpeningPost) is written with the items.
    */
-  async function enqueueAcked(items) {
+  async function enqueueAcked(items, pendingPost) {
     // Every sweep path funnels through here (pages, first-sight windows, opening posts), so
     // one filter covers DMs, group DMs and thread comments alike.
     if (botSenders && items.length) {
@@ -75,7 +101,7 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
       });
     }
     const fresh = items.filter((it) => !queue.has(it.id));
-    await queue.enqueueAll(fresh, now());
+    await queue.enqueueAll(fresh, now(), pendingPost);
     // Unconditionally — including when we added nothing. The caller advances the cursor
     // right after this returns, and under CONCURRENT sweeps (webhook fast path racing the
     // poll loop) "we added nothing" can mean "another sweep added them and its fsync is
@@ -99,7 +125,7 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
     }
   }
 
-  function toItem({ raw, kind, peerId, conversationId, threadId, channelId, firstSight }) {
+  function toItem({ raw, kind, peerId, conversationId, threadId, channelId, firstSight, freshSince = freshSinceTs }) {
     return {
       id: kind === "conv" ? `conv-msg:${raw.id}` : kind === "thread" ? `thread-comment:${raw.id}` : `thread-post:${threadId}`,
       kind, peerId, conversationId, threadId, channelId,
@@ -117,7 +143,7 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
       recipients: raw.recipients ?? null,
       groups: raw.groups ?? null,
       attachmentCount: fileCount(raw.attachments),
-      firstSightBacklog: isBacklog(firstSight, raw.posted_ts),
+      firstSightBacklog: isBacklog(firstSight, raw.posted_ts, freshSince),
       state: "queued", attempts: 0, nextAttemptAt: 0, enqueuedAt: now(),
     };
   }
@@ -191,6 +217,52 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
     });
   }
 
+  /** When to try a failed opening-post fetch again; null (with the reason logged) when never. */
+  function nextTry(threadId, channelId, err, pending, backlog) {
+    const at = now();
+    const post = pending ?? { channelId, freshSinceTs, since: at };
+    let never = null;
+    if (POST_GONE.has(err?.status)) never = "Twist won't give it";
+    // With a record, the fresh line of the first sight holds, not this process's.
+    else if (!pending && backlog) never = "the thread is backlog";
+    else if (!pending && queue.pendingPostCount() >= MAX_PENDING_POSTS) never = `${MAX_PENDING_POSTS} others are waiting`;
+    else if (at >= post.since + POST_RETRY_FOR_MS) never = "24 h of tries";
+    // One line at the first failure and one if it is given up; the tries between are quiet.
+    if (never || !pending) log(`thread post fetch failed ${threadId}: ${String(err)}${never ? ` (not tried again: ${never})` : ""}`);
+    return never ? null : { ...post, nextAt: at + Math.min(at - post.since, POST_RETRY_MAX_WAIT_MS) };
+  }
+
+  /**
+   * Read a thread's opening post: what to queue, and the PendingPost to keep (null = none) in the same
+   * write. A failed fetch doesn't throw, so the comments don't wait for the post; a cut-off one does.
+   */
+  async function readOpeningPost(threadId, channelId, backlog = false) {
+    const pending = queue.getPendingPost(threadId);
+    const read = (items, post) => ({ items, pendingPost: { threadId, post } });
+    if (queue.has(`thread-post:${threadId}`)) return read([], null);
+    let post;
+    try {
+      const { signal } = composeCycleSignal(abortSignal, { deadlineMs: POST_TIMEOUT_MS });
+      post = await client.getThread(threadId, signal);
+    } catch (err) {
+      // Nothing is written: a new thread stays new, a pending post stays pending.
+      if (isCutOff(err)) throw err;
+      return read([], nextTry(threadId, channelId, err, pending, backlog));
+    }
+    if (!post || String(post.creator) === String(botUserId)) return read([], null);
+    const raw = { ...post, id: post.id, obj_index: 0 };
+    return read([toItem({ raw, kind: "thread-post", peerId: `thread:${threadId}`, threadId, channelId, firstSight: true, freshSince: pending?.freshSinceTs })], null);
+  }
+
+  /** Try a pending opening post again; only the post is queued. */
+  async function retryPost(threadId) {
+    // This poll's sweep of the same thread, new again after a lost cursor write, may have dealt with it.
+    const pending = queue.getPendingPost(threadId);
+    if (!pending || pending.nextAt > now()) return;
+    const { items, pendingPost } = await readOpeningPost(threadId, pending.channelId);
+    await enqueueAcked(items, pendingPost);
+  }
+
   async function sweepThread(t) {
     const threadId = t.thread_id;
     const firstSight = cursors.isFirstSight("threads", threadId);
@@ -202,21 +274,11 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
     let nextCursor;
     if (firstSight) {
       const comments = (await client.getThreadComments(threadId, { limit: ITEM_FETCH_LIMIT, signal: abortSignal })) ?? [];
-      const items = toItems(comments, -1);
-      if (!queue.has(`thread-post:${threadId}`)) {
-        try {
-          const post = await client.getThread(threadId, abortSignal);
-          if (post && String(post.creator) !== String(botUserId)) {
-            items.push(toItem({ raw: { ...post, id: post.id, obj_index: 0 }, kind: "thread-post", peerId: `thread:${threadId}`, threadId, channelId: t.channel_id, firstSight }));
-          }
-        } catch (err) {
-          // Going on would set the cursor, and a thread with a cursor never gets its opening
-          // post fetched again: the post would be lost.
-          if (isCutOff(err)) throw err;
-          log(`thread post fetch failed ${threadId}: ${String(err)}`);
-        }
-      }
-      await enqueueAcked(items);
+      // The post is older than its comments: one behind the fresh line makes it backlog, never answered.
+      const backlog = comments.some((cm) => cm.posted_ts < freshSinceTs);
+      const { items, pendingPost } = await readOpeningPost(threadId, t.channel_id, backlog);
+      // One write for both, before the cursor: a thread with a cursor gets its post from the pending list only.
+      await enqueueAcked([...toItems(comments, -1), ...items], pendingPost);
       nextCursor = advanceCursor(-1, comments);
       await cursors.setCursor("threads", threadId, nextCursor);
     } else {
@@ -375,8 +437,10 @@ export function createProducer({ client, queue, cursors, botUserId, freshSinceTs
         if (isCutOff(err)) return stopPoll(threadsUnread);
         throw err;
       }
-      const threads = unread.filter((t) => t.direct_mention);
-      const threadsLeft = await sweepEach(threads, sweepThread, (t, err) => log(`thread sweep ${t.thread_id} failed: ${String(err)}`));
+      // Listed before the sweeps, so a post that fails in this poll waits for a later one.
+      const retries = queue.duePosts(now()).slice(0, MAX_POST_RETRIES_PER_POLL).map((id) => ({ thread_id: id, postOnly: true }));
+      const threads = [...unread.filter((t) => t.direct_mention), ...retries];
+      const threadsLeft = await sweepEach(threads, (t) => (t.postOnly ? retryPost(t.thread_id) : sweepThread(t)), (t, err) => log(`thread sweep ${t.thread_id} failed: ${String(err)}`));
       if (abortSignal?.aborted) stopPoll(sweepsLeft(threadsLeft, "thread"));
     },
   };

@@ -185,3 +185,52 @@ test("whenPersisted reflects an in-flight write even when the caller added nothi
   await Promise.all([first, gate]);
   assert.equal(durable, true);
 });
+
+// twist-plugin-522: opening posts still to be read live in the queue file.
+const POST = { channelId: 3, freshSinceTs: 1_785_890_000, since: T0, nextAt: T0 + 5_000 };
+
+test("522: a pending opening post survives a restart, is due from its time on, and goes when cleared", async () => {
+  const { path } = freshStore();
+  const q = createQueueStore(path);
+  await q.load();
+  await q.enqueueAll([item("conv-msg:1")], T0);
+  await q.enqueueAll([], T0, { threadId: 7, post: { ...POST, nextAt: T0 + 6_000 } });
+  await q.enqueueAll([], T0, { threadId: 8, post: POST });
+
+  const reloaded = createQueueStore(path);
+  await reloaded.load();
+  assert.deepEqual(reloaded.getPendingPost(8), POST);
+  assert.equal(reloaded.pendingPostCount(), 2);
+  assert.deepEqual(reloaded.duePosts(T0 + 4_999), []);
+  assert.deepEqual(reloaded.duePosts(T0 + 5_000), [8]);
+  assert.deepEqual(reloaded.duePosts(T0 + 6_000), [8, 7], "longest due first");
+  assert.equal(await reloaded.enqueueAll([item("thread-post:8")], T0, { threadId: 8, post: null }), 1);
+
+  const last = createQueueStore(path);
+  await last.load();
+  assert.equal(last.getPendingPost(8), undefined);
+  assert.deepEqual(last.duePosts(T0 + 9_000), [7]);
+  assert.equal(last.has("conv-msg:1") && last.has("thread-post:8"), true);
+});
+
+test("522: a missing or damaged pendingPosts field, or record, reads as none and the queue still loads", async () => {
+  const { since, ...noSince } = POST;
+  const { freshSinceTs, ...noFresh } = POST;
+  const damaged = [undefined, null, "x", 5, [POST], { 7: null }, { 7: "x" }, { 7: noSince }, { 7: { ...POST, nextAt: "soon" } }, { seven: POST }, { "07": POST }, { "7.0": POST }, { 0: POST }, { "-7": POST }, { 7: noFresh }];
+  for (const pendingPosts of damaged) {
+    const label = JSON.stringify(pendingPosts);
+    const { path, dir } = freshStore();
+    writeFileSync(path, JSON.stringify({ items: { "conv-msg:1": item("conv-msg:1") }, tombstones: ["conv-msg:0"], pendingPosts }));
+    const q = createQueueStore(path);
+    await q.load(T0);
+    assert.equal(q.pendingPostCount(), 0, label);
+    assert.deepEqual(q.duePosts(T0 + 9_000), [], label);
+    assert.equal(q.has("conv-msg:1") && q.has("conv-msg:0"), true, label);
+    assert.equal(existsSync(join(dir, `queue.json.corrupt-${T0}`)), false, label);
+  }
+  const { path } = freshStore();
+  writeFileSync(path, JSON.stringify({ items: {}, tombstones: [], pendingPosts: { 7: null, 8: POST } }));
+  const q = createQueueStore(path);
+  await q.load(T0);
+  assert.deepEqual(q.duePosts(T0 + 5_000), [8], "a sound record beside a damaged one is kept");
+});
