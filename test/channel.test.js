@@ -7,6 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import module from "node:module";
+import { FLAG_CASES } from "./helpers/flag-cases.js";
 
 const canHook = typeof module.registerHooks === "function";
 const skip = canHook ? false : "needs node:module registerHooks (Node >=22.15)";
@@ -49,7 +50,7 @@ const LOCAL = {
     }`,
 };
 
-let channel, runtime;
+let channel, config, runtime;
 if (canHook) {
   module.registerHooks({
     resolve(spec, ctx, next) {
@@ -68,6 +69,7 @@ if (canHook) {
     },
   });
   channel = await import("../src/channel.js");
+  config = await import("../src/config.js");
   runtime = await import("../src/runtime.js");
 }
 
@@ -161,4 +163,21 @@ test("515: an unconfigured account is refused before the monitor starts", { skip
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
   }
+});
+
+test("557: the resolved account's enabled follows channels.twist.enabled", { skip }, () => {
+  for (const [section, on] of FLAG_CASES)
+    assert.equal(config.resolveTwistAccount({ channels: { twist: section } }).enabled, on, JSON.stringify(section));
+  assert.equal(config.resolveTwistAccount({}).enabled, true, "no channels at all");
+  const off = { channels: { twist: { ...CFG.channels.twist, enabled: false } } };
+  assert.equal(config.resolveTwistAccount(off).configured, true, "a channel turned off keeps its configured state");
+});
+
+test("557: the plugin's config.isEnabled answers from the account", { skip }, () => {
+  const { isEnabled } = channel.twistPlugin.base.config;
+  assert.equal(typeof isEnabled, "function", "the plugin defines config.isEnabled");
+  assert.equal(isEnabled({ enabled: false }), false);
+  assert.equal(isEnabled({ enabled: true }), true);
+  for (const [section, on] of FLAG_CASES)
+    assert.equal(isEnabled(config.resolveTwistAccount({ channels: { twist: section } })), on, JSON.stringify(section));
 });
