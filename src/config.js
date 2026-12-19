@@ -1,6 +1,7 @@
 // Account/config resolution for the single-account Twist channel.
 import { readFileSync } from "node:fs";
 import { createTopLevelChannelConfigAdapter } from "openclaw/plugin-sdk/channel-config-helpers";
+import { channelEnabled } from "./flag.js";
 import { resolveWebhookIngressConfig } from "./webhook.js";
 import { resolveLoopGuardConfig } from "./loop-breaker.js";
 
@@ -8,7 +9,7 @@ export const SECTION_KEY = "twist";
 export const DEFAULT_ACCOUNT_ID = "default";
 export const DEFAULT_POLL_INTERVAL_MS = 15000;
 
-/** @typedef {{accountId:string, config:any, token?:string, workspaceId?:number|string, botUserId?:number|string, pollIntervalMs:number, configured:boolean, defaultTo?:string}} TwistAccount */
+/** @typedef {{accountId:string, config:any, token?:string, workspaceId?:number|string, botUserId?:number|string, pollIntervalMs:number, enabled:boolean, configured:boolean, defaultTo?:string}} TwistAccount */
 
 const firstNonEmpty = (...vals) => {
   for (const v of vals) {
@@ -70,6 +71,7 @@ export function resolveTwistAccount(cfg) {
     webhookDisabledReason: webhookIngress.enabled ? undefined : webhookIngress.reason,
     // neverMute / criticalTo / loopBreaker, defaults applied (see loop-breaker.js).
     loopGuards: resolveLoopGuardConfig(section),
+    enabled: channelEnabled(section),
     configured: Boolean(token && workspaceId && botUserId),
   };
 }

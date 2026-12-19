@@ -74,6 +74,7 @@ export const twistPlugin = createChatChannelPlugin({
     reload: { configPrefixes: ["channels.twist"] },
     config: {
       ...twistConfigAdapter,
+      isEnabled: (account) => account.enabled !== false,
       isConfigured: (account) => account.configured,
       hasConfiguredState: ({ cfg }) => resolveTwistAccount(cfg).configured,
       describeAccount: (account) => ({

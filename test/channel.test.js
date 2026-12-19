@@ -178,6 +178,14 @@ test("557: the plugin's config.isEnabled answers from the account", { skip }, ()
   assert.equal(typeof isEnabled, "function", "the plugin defines config.isEnabled");
   assert.equal(isEnabled({ enabled: false }), false);
   assert.equal(isEnabled({ enabled: true }), true);
+  assert.equal(isEnabled({}), true, "an account with no enabled is on");
   for (const [section, on] of FLAG_CASES)
     assert.equal(isEnabled(config.resolveTwistAccount({ channels: { twist: section } })), on, JSON.stringify(section));
+});
+
+test("557: a channel turned off still answers as configured", { skip }, () => {
+  const { isConfigured, hasConfiguredState } = channel.twistPlugin.base.config;
+  const cfg = { channels: { twist: { ...CFG.channels.twist, enabled: false } } };
+  assert.equal(isConfigured(config.resolveTwistAccount(cfg)), true, "isConfigured");
+  assert.equal(hasConfiguredState({ cfg }), true, "hasConfiguredState");
 });
