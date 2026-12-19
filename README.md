@@ -243,7 +243,7 @@ See [`openclaw.twist.example.json5`](./openclaw.twist.example.json5) for a fully
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `enabled` | boolean | `false` | Turn the channel on |
+| `enabled` | boolean | `true` | Only `false` turns the channel off: it then neither polls nor counts as a configured message channel |
 | `token` / `tokenFile` | string | — | Bot token (incl. `oauth2:`), or a file path |
 | `workspaceId` | int/string | — | Twist workspace id |
 | `botUserId` | int/string | — | Bot account user id (mention target) |
