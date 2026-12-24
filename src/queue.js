@@ -21,7 +21,7 @@ function readPendingPosts(field) {
   return Object.fromEntries(Object.entries(field).filter(sound));
 }
 
-export function createQueueStore(filePath, { log } = {}) {
+export function createQueueStore(filePath, { log, logError } = {}) {
   // pendingPosts: threads whose opening post is still to be read (PendingPost in producer.js). They live
   // here, not beside the cursors, because an in-process restart shares this store (monitor.js), so no
   // second store can drop or revive one.
@@ -29,6 +29,7 @@ export function createQueueStore(filePath, { log } = {}) {
   let tombstoneSet = new Set();
   let loaded = false;
   let writeChain = Promise.resolve();
+  let writeFailing = false;
   // The most recent persist, WITH its rejection intact. `writeChain` deliberately swallows
   // failures so one bad write can't poison later chaining, which makes it useless as a
   // durability signal — it resolves whether or not the bytes landed. Callers asking "is
@@ -93,6 +94,20 @@ export function createQueueStore(filePath, { log } = {}) {
     });
     writeChain = p.catch(() => {});
     lastPersist = p;
+    // A caller may only note the failure in passing (a sweep that will run again), so it is said here, at error
+    // level: once, then quiet until a write works again.
+    p.then(
+      () => { writeFailing = false; },
+      (err) => {
+        if (writeFailing) return;
+        writeFailing = true;
+        try {
+          logError?.(`cannot save ${filePath}: ${String(err)}. What the bot has read is not kept across a restart until this works (said once).`);
+        } catch {
+          // a logger that throws must not become an unhandled rejection: the caller still gets the write's own error
+        }
+      },
+    );
     return p;
   }
 

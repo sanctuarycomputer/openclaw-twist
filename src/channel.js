@@ -1,7 +1,5 @@
 // The Twist ChannelPlugin object, shared by the runtime entry (index.js) and the
 // lightweight setup entry (setup-entry.js).
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 import { createChatChannelPlugin } from "openclaw/plugin-sdk/channel-core";
 import { resolveLoggerBackedRuntime } from "openclaw/plugin-sdk/extension-shared";
 import { createAccountStatusSink } from "openclaw/plugin-sdk/channel-outbound";
@@ -11,16 +9,7 @@ import { twistConfigAdapter, resolveTwistAccount, resolveRequireMention } from "
 import { twistOutbound } from "./outbound.js";
 import { monitorTwistProvider } from "./monitor.js";
 import { createCursorStore } from "./state.js";
-
-const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const STATE_DIR = join(PLUGIN_ROOT, ".state");
-const STATE_FILE = join(STATE_DIR, "cursors.json");
-// Durable ingestion queue — lives alongside the cursors file so both survive (or are
-// lost) together; the cursor is only a refetch bound, the queue is the delivery record.
-const QUEUE_FILE = join(STATE_DIR, "queue.json");
-// Webhook latency breadcrumbs. Pure diagnostics: never read back by the pipeline, bounded
-// by rotation, and safe to delete at any time.
-const TRACE_FILE = join(STATE_DIR, "webhook-trace.jsonl");
+import { statePaths } from "./paths.js";
 
 export const meta = {
   id: "twist",
@@ -47,7 +36,11 @@ async function startTwistAccount(ctx) {
   const statusSink = ctx.setStatus
     ? createAccountStatusSink({ accountId: ctx.accountId, setStatus: ctx.setStatus })
     : undefined;
-  const cursors = createCursorStore(STATE_FILE, { log: (m) => ctx.log?.info?.(`[${ctx.accountId}] twist: ${m}`) });
+  const files = statePaths();
+  const cursors = createCursorStore(files.cursors, {
+    log: (m) => ctx.log?.info?.(`[${ctx.accountId}] twist: ${m}`),
+    logError: (m) => ctx.log?.error?.(`[${ctx.accountId}] twist: ${m}`),
+  });
   await cursors.load(Date.now());
   ctx.log?.info?.(`[${ctx.accountId}] starting Twist poller (workspace ${account.workspaceId})`);
   await runStoppableMonitor({
@@ -60,8 +53,8 @@ async function startTwistAccount(ctx) {
         abortSignal: ctx.abortSignal,
         statusSink,
         cursors,
-        queuePath: QUEUE_FILE,
-        tracePath: TRACE_FILE,
+        queuePath: files.queue,
+        tracePath: files.trace,
       }),
   });
 }

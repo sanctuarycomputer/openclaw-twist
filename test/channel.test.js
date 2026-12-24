@@ -40,9 +40,10 @@ const LOCAL = {
       return { stop: () => { t.stops++; } };
     }`,
   "/src/state.js": `
-    export function createCursorStore(path) {
+    export function createCursorStore(path, opts) {
       const t = globalThis.__twist515;
       t.cursorPaths.push(path);
+      t.cursorOpts.push(opts);
       // load finishes a tick later, so a start that doesn't await it reaches the monitor first.
       const store = { load: async (now) => { await new Promise((r) => setImmediate(r)); t.cursorLoads.push(now); } };
       t.cursorStores.push(store);
@@ -85,8 +86,10 @@ function within(p, label, ms = 2000) {
 }
 const CFG = { channels: { twist: { token: "tok-515", workspaceId: "11", botUserId: "22" } } };
 
+delete process.env.OPENCLAW_STATE_DIR; // the runner's own (a box has one) is not this file's
+
 function setup() {
-  globalThis.__twist515 = { monitorCalls: [], stops: 0, cursorPaths: [], cursorLoads: [], cursorStores: [], loadsAtMonitorStart: [] };
+  globalThis.__twist515 = { monitorCalls: [], stops: 0, cursorPaths: [], cursorOpts: [], cursorLoads: [], cursorStores: [], loadsAtMonitorStart: [] };
   runtime.setTwistRuntime({ logging: { getChildLogger: (b) => ({ bindings: b }) } });
   return globalThis.__twist515;
 }
@@ -133,6 +136,27 @@ test("515: startAccount starts the monitor, wires account status, and stops it o
   ac.abort();
   await within(run, "the channel run after abort");
   assert.equal(t.stops, 1);
+});
+
+test("680: a relative OPENCLAW_STATE_DIR fails the channel's start, before the monitor", { skip }, async (t) => {
+  const s = setup();
+  process.env.OPENCLAW_STATE_DIR = "state";
+  t.after(() => delete process.env.OPENCLAW_STATE_DIR);
+  const { ctx } = ctxFor();
+  await assert.rejects(within(channel.twistPlugin.base.gateway.startAccount(ctx), "the refused start"), /OPENCLAW_STATE_DIR is "state", which is not an absolute path/);
+  assert.equal(s.monitorCalls.length, 0);
+});
+
+test("680: the cursor store's write failures go to the account's error log", { skip }, async () => {
+  const t = setup();
+  const errors = [];
+  const { ctx, ac } = ctxFor({ log: { info: () => {}, error: (m) => errors.push(m) } });
+  const run = channel.twistPlugin.base.gateway.startAccount(ctx);
+  t.cursorOpts[0].logError("cannot save");
+  assert.deepEqual(errors, ["[default] twist: cannot save"]);
+  await tick();
+  ac.abort();
+  await within(run, "the channel run after abort");
 });
 
 test("515: with no setStatus the monitor gets no status sink", { skip }, async () => {

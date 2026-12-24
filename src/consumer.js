@@ -70,6 +70,12 @@ export function hungTurnAlertText(minutes) {
 // first seen): this guard applies at every encounter, however the item got queued.
 export const REPLAY_HORIZON_MS = 24 * 3600 * 1000;
 
+// openclaw ends a turn that its own stop cut off as it ends a turn that chose to say nothing: no error, no reply
+// (twist-plugin-680). So such a turn is not recorded `done` until this process has outlived it by this long, well past
+// the seconds openclaw takes to exit after it cuts its turns off. If the process goes first, boot recovery sends the
+// message again, and openclaw turns away one it had already claimed or finished.
+export const SILENT_HOLD_MS = 60_000;
+
 // Permanent = the message/target is gone; retrying can never help. Generic 400s (bad
 // request) are NOT included — they may be transient (rate-limit-shaped, malformed by a
 // retry-able upstream hiccup, etc.) and should ride the backoff ladder like anything else.
@@ -264,6 +270,7 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
   }
 
   async function settle(item) {
+    let outcome;
     try {
       try {
         const verdict = await policyVerdict(item);
@@ -279,7 +286,7 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
           return;
         }
         await safeReact(item, "add", "⏳");
-        await runTurn(item, { commandAuthorized: verdict.commandAuthorized });
+        outcome = await runTurn(item, { commandAuthorized: verdict.commandAuthorized });
       } catch (err) {
         // None of this may throw out of settle(): settle() is fired-and-forgotten by tick(),
         // so an escaping rejection would become an unhandled rejection and (Node >=20) kill
@@ -300,13 +307,26 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
       try {
         await safeReact(item, "remove", "⏳");
         await safeReact(item, "add", "✅");
-        await queue.transition(item.id, { state: "done" }, now());
+        // Nothing posted: the row stays "processing", marked, until tick() finds the hold over (SILENT_HOLD_MS).
+        await queue.transition(item.id, outcome?.delivered === false ? { endedSilentAt: now() } : { state: "done" }, now());
       } catch (err) {
         log(`turn for ${item.id} (${item.peerId}) succeeded but recording it failed — leaving in "processing" for boot recovery (NOT retrying: the reply already went out): ${String(err)}`);
         await safeAlert(`twist queue: item ${item.id} (${item.peerId}) answered but could not be recorded done: ${String(err).slice(0, 300)}`);
       }
     } finally {
       inFlight.delete(item.peerId);
+    }
+  }
+
+  /** Turns that ended with nothing posted, and that this process has outlived by SILENT_HOLD_MS, are done. */
+  async function finishSilentTurns() {
+    for (const item of queue.itemsInState("processing")) {
+      if (item.endedSilentAt === undefined || now() - item.endedSilentAt < SILENT_HOLD_MS) continue;
+      try {
+        await queue.transition(item.id, { state: "done" }, now());
+      } catch (err) {
+        log(`could not record ${item.id} done: ${String(err)}`); // done in memory; the next write that works saves it
+      }
     }
   }
 
@@ -365,7 +385,8 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
     // if a claimed item's runTurn never resolves (e.g. hung upstream call), this hangs
     // forever. tick()'s own claim loop never awaits this.
     async idle() { await Promise.allSettled([...settlePromises]); },
-    // Boot-only: sweeps items stuck in "processing" from a previous process's crash. Must
+    // Boot-only: sweeps items a previous process left "processing": it died mid-turn, or within SILENT_HOLD_MS of
+    // the end of a turn that posted nothing. Must
     // never run while tick()/settle() has turns in flight — it would race the same items'
     // reactions and transitions against the live consumer loop.
     async recoverOrphans() {
@@ -381,6 +402,12 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
           log(`boot recovery: ${item.id} -> done (reply found)`);
           continue;
         }
+        // Its last try did end, with nothing to post: no apology for that.
+        if (item.endedSilentAt !== undefined && (item.attempts ?? 0) >= MAX_ATTEMPTS) {
+          await queue.transition(item.id, { state: "done" }, now());
+          log(`boot recovery: ${item.id} -> done (${item.attempts} attempts, the last ended with nothing posted)`);
+          continue;
+        }
         // Poison message: this item has burned every attempt and the process died mid-turn
         // again. Requeueing it unconditionally would re-claim it on every boot forever — a
         // crash loop that also blocks its peer. Dead-letter it like any other exhausted item.
@@ -389,7 +416,7 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
           await deadLetter(item, `orphaned mid-turn after ${item.attempts} attempts (process died during the turn)`, item.attempts);
           continue;
         }
-        await queue.transition(item.id, { state: "queued", nextAttemptAt: 0 }, now());
+        await queue.transition(item.id, { state: "queued", nextAttemptAt: 0, endedSilentAt: undefined }, now());
         log(`boot recovery: ${item.id} -> requeued`);
       }
     },
@@ -397,6 +424,7 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
       if (ticking) return; // a concurrent tick() call is a no-op, not a second claim pass
       ticking = true;
       try {
+        await finishSilentTurns();
         // Depth counts only messages someone is waiting on: 247 queued backlog items on 2026-09-29 were old
         // messages the drain could not set aside (the disk was full), not a wedged consumer.
         const waiting = waitingItems();

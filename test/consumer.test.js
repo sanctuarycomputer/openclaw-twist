@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createQueueStore } from "../src/queue.js";
-import { createConsumer, BACKOFF_MS, MAX_ATTEMPTS, MAX_GLOBAL_TURNS, HIGH_WATER, HUNG_TURN_ALERT_MS, REPLAY_HORIZON_MS, isPermanentError, syncSkipReason } from "../src/consumer.js";
+import { createConsumer, BACKOFF_MS, MAX_ATTEMPTS, MAX_GLOBAL_TURNS, HIGH_WATER, HUNG_TURN_ALERT_MS, REPLAY_HORIZON_MS, SILENT_HOLD_MS, isPermanentError, syncSkipReason } from "../src/consumer.js";
 import { storageAlertText, isRepeatIncident, incidentKey, ALERT_HEADER, backlogAlertText, hungTurnAlertText } from "../src/consumer.js";
 
 // twist-plugin-399: every temp folder this file makes is removed after its tests, pass or fail.
@@ -230,6 +230,98 @@ test("recorded-success failure does not re-dispatch the turn (no duplicate reply
 
   await drain(consumer); // a later tick must not pick it up either
   assert.deepEqual(calls.turns, ["conv-msg:500"]);
+});
+
+// twist-plugin-680: openclaw ends a turn that a stop cut off without an error and without a reply, as it ends one that
+// chose to say nothing. Only a process that lives on tells them apart.
+test("680: a turn that ended with nothing posted is done only after the hold, and does not hold its peer", async () => {
+  const clock = { t: T0 };
+  const turns = [];
+  const { queue, consumer } = await harness({
+    clock,
+    items: [baseItem("conv-msg:1"), baseItem("conv-msg:2", { messageId: 501, objIndex: 1 })],
+    runTurn: async (item) => { turns.push(item.id); return { delivered: item.id === "conv-msg:2" }; },
+  });
+  await drain(consumer);
+  await drain(consumer);
+  assert.deepEqual(turns, ["conv-msg:1", "conv-msg:2"]);
+  assert.equal(queue.get("conv-msg:1").state, "processing");
+  assert.equal(queue.get("conv-msg:2").state, "done", "a delivered reply is done at once");
+  clock.t = T0 + SILENT_HOLD_MS - 1;
+  await drain(consumer);
+  assert.equal(queue.get("conv-msg:1").state, "processing");
+  clock.t = T0 + SILENT_HOLD_MS;
+  await drain(consumer);
+  assert.equal(queue.get("conv-msg:1").state, "done");
+  assert.deepEqual(turns, ["conv-msg:1", "conv-msg:2"], "no second turn");
+});
+
+test("680: a turn still running after the hold's length stays processing, so a stop can still recover it", async () => {
+  const clock = { t: T0 };
+  let end;
+  const { queue, consumer } = await harness({
+    clock,
+    items: [baseItem("conv-msg:1")],
+    runTurn: () => new Promise((r) => { end = r; }),
+  });
+  await consumer.tick();
+  await flushMicrotasks();
+  clock.t += 2 * SILENT_HOLD_MS;
+  await consumer.tick();
+  assert.equal(queue.get("conv-msg:1").state, "processing");
+  end({ delivered: true });
+  await consumer.idle();
+  assert.equal(queue.get("conv-msg:1").state, "done");
+});
+
+test("680: the hold counts from the turn's end, not from its claim", async () => {
+  const clock = { t: T0 };
+  const { queue, consumer } = await harness({
+    clock,
+    items: [baseItem("conv-msg:1")],
+    runTurn: async () => { clock.t += 10 * SILENT_HOLD_MS; return { delivered: false }; }, // a long turn
+  });
+  await drain(consumer);
+  assert.equal(queue.get("conv-msg:1").state, "processing");
+  clock.t += SILENT_HOLD_MS;
+  await drain(consumer);
+  assert.equal(queue.get("conv-msg:1").state, "done");
+});
+
+test("680: a disk that fails when the hold ends does not stop the poll's other work", async () => {
+  const clock = { t: T0 };
+  const turns = [];
+  const { queue, consumer } = await harness({
+    clock,
+    items: [baseItem("conv-msg:1")],
+    runTurn: async (item) => { turns.push(item.id); return { delivered: item.id !== "conv-msg:1" }; },
+  });
+  await drain(consumer);
+  await queue.enqueueAll([baseItem("conv-msg:2", { peerId: "conv:2", messageId: 501 })], clock.t);
+  const real = queue.transition.bind(queue);
+  queue.transition = async (id, patch, now) => {
+    if (id === "conv-msg:1" && patch.state === "done") throw new Error("ENOSPC");
+    return real(id, patch, now);
+  };
+  clock.t += SILENT_HOLD_MS;
+  await drain(consumer);
+  assert.deepEqual(turns, ["conv-msg:1", "conv-msg:2"]);
+});
+
+test("680: the hold outlasts openclaw's exit after it cuts its turns off", () => {
+  assert.ok(SILENT_HOLD_MS >= 60_000, `the hold is ${SILENT_HOLD_MS} ms`); // where openclaw exited by itself, it took 3 to 10 s
+});
+
+test("680: boot recovery gives such a turn another try, and after the last one ends it with no apology", async () => {
+  const { queue, consumer, calls } = await harness({ items: [baseItem("conv-msg:1"), baseItem("conv-msg:2", { peerId: "conv:2" })] });
+  await queue.transition("conv-msg:1", { state: "processing", claimedAt: T0, attempts: 1, endedSilentAt: T0 });
+  await queue.transition("conv-msg:2", { state: "processing", claimedAt: T0, attempts: MAX_ATTEMPTS, endedSilentAt: T0 });
+  await consumer.recoverOrphans();
+  assert.equal(queue.get("conv-msg:1").state, "queued");
+  assert.equal(queue.get("conv-msg:1").endedSilentAt, undefined, "a crash in the next try is a crash, not a silent end");
+  assert.equal(queue.get("conv-msg:2").state, "done");
+  assert.deepEqual(calls.replies, []);
+  assert.deepEqual(calls.alerts, []);
 });
 
 // An item whose turn kills the process is poison: recoverOrphans requeuing it
