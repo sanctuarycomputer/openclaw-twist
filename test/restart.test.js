@@ -108,7 +108,8 @@ async function setup(t) {
     const files = readdirSync(state, { recursive: true }).filter((f) => f.endsWith("queue.json"));
     return files.map((f) => JSON.parse(readFileSync(join(state, f), "utf8")).items[id]?.state).find(Boolean);
   };
-  return { signal: (name) => child.kill(name), rowState, threadRead: () => threadRead, state, dm, comments, turns, writes, held, silent, say, boot, stop, read };
+  const botSays = (rows, id, agoS) => push(rows, id, BOT, "a post of the bot's", agoS);
+  return { botSays, signal: (name) => child.kill(name), rowState, threadRead: () => threadRead, state, dm, comments, turns, writes, held, silent, say, boot, stop, read };
 }
 
 describe("680: a restart", { concurrency: 3, skip }, () => {
@@ -171,6 +172,7 @@ test("680: a DM whose turn ended with nothing posted just before the box stopped
   const s = await setup(t);
   await s.boot();
   s.silent.add("501");
+  s.botSays(s.dm, 500, 60); // before 501, so no answer to it
   s.say(s.dm, 501, 0);
   await until("501's turn has ended and is saved", () => {
     const row = s.read("queue.json")?.items["conv-msg:501"];
@@ -184,6 +186,21 @@ test("680: a DM whose turn ended with nothing posted just before the box stopped
   await sleep(500);
   assert.deepEqual(s.turns, ["501", "501"]);
   assert.equal(s.writes.filter((w) => w.includes("answer to 501")).length, 1);
+});
+
+test("680: a DM the bot has posted in since its turn began is taken as answered after the boot", async (t) => {
+  const s = await setup(t);
+  await s.boot();
+  s.held.add("501");
+  s.say(s.dm, 501, 0);
+  await until("501's turn runs", () => s.turns.includes("501"));
+  s.botSays(s.dm, 9001, 0); // the answer went out, and the box stopped before the row was saved
+  await s.stop();
+  s.held.clear();
+  await s.boot();
+  await until("501 is saved as done", () => s.rowState("conv-msg:501") === "done");
+  await sleep(500);
+  assert.deepEqual(s.turns, ["501"]);
 });
 
 test("680: a message already answered is not given a second turn after a boot", async (t) => {

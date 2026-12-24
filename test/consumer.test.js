@@ -256,6 +256,24 @@ test("680: a turn that ended with nothing posted is done only after the hold, an
   assert.deepEqual(turns, ["conv-msg:1", "conv-msg:2"], "no second turn");
 });
 
+test("680: a turn still running after the hold's length stays processing, so a stop can still recover it", async () => {
+  const clock = { t: T0 };
+  let end;
+  const { queue, consumer } = await harness({
+    clock,
+    items: [baseItem("conv-msg:1")],
+    runTurn: () => new Promise((r) => { end = r; }),
+  });
+  await consumer.tick();
+  await flushMicrotasks();
+  clock.t += 2 * SILENT_HOLD_MS;
+  await consumer.tick();
+  assert.equal(queue.get("conv-msg:1").state, "processing");
+  end({ delivered: true });
+  await consumer.idle();
+  assert.equal(queue.get("conv-msg:1").state, "done");
+});
+
 test("680: the hold counts from the turn's end, not from its claim", async () => {
   const clock = { t: T0 };
   const { queue, consumer } = await harness({
