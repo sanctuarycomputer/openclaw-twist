@@ -86,14 +86,16 @@ const WEBHOOK_HINT_DEBOUNCE_MS = 2000;
  */
 const QUEUE_STORES = new Map(); // queuePath -> { store, ready, recovery, inFlight, log }
 
-function acquireQueueStore(queuePath, log) {
+function acquireQueueStore(queuePath, log, logError) {
   let entry = QUEUE_STORES.get(queuePath);
   if (entry) {
-    entry.log = log; // a restart brings a fresh logger; the store keeps writing to the live one
+    // a restart brings fresh loggers; the store keeps writing to the live ones
+    entry.log = log;
+    entry.logError = logError;
     return entry;
   }
-  entry = { log, store: null, ready: null, recovery: null, inFlight: new Map() };
-  entry.store = createQueueStore(queuePath, { log: (m) => entry.log?.(m) });
+  entry = { log, logError, store: null, ready: null, recovery: null, inFlight: new Map() };
+  entry.store = createQueueStore(queuePath, { log: (m) => entry.log?.(m), logError: (m) => entry.logError?.(m) });
   // Cache the load PROMISE (not its result) so two concurrent starts share one load; evict
   // on failure so a transient IO fault doesn't wedge the account until process restart.
   entry.ready = entry.store.load(Date.now()).catch((err) => {
@@ -135,7 +137,7 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
   const lifecycle = new AbortController();
   abortSignal?.addEventListener?.("abort", () => lifecycle.abort(), { once: true });
 
-  const queueEntry = acquireQueueStore(queuePath, log);
+  const queueEntry = acquireQueueStore(queuePath, log, (m) => (runtime.error ?? runtime.log)?.(`[twist] ${m}`));
   await queueEntry.ready;
   const queue = queueEntry.store;
   // Process-lived (the producer is rebuilt per cycle): holds the cached workspace bot set.
@@ -277,9 +279,10 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
       verdict: { admit: true, admission: "dispatch", commandAuthorized },
       onDelivery: (outcome) => deliveries.push(outcome),
     });
-    const { retry } = turnDeliveryVerdict(deliveries);
+    const { delivered, retry } = turnDeliveryVerdict(deliveries);
     if (retry === "incomplete-turn") throw new Error("incomplete-turn fallback suppressed — retrying");
     if (retry === "delivery-failed") throw new Error("reply delivery to Twist failed — retrying");
+    return { delivered }; // false: silent by choice, or cut off by a stop (SILENT_HOLD_MS in consumer.js)
   };
 
   // Boot recovery: did the bot already answer this item before the crash? True when a

@@ -170,12 +170,14 @@ Requests are guarded the same way the host's bundled webhook channels guard thei
 
 ### State files
 
-- `.state/cursors.json` — per-thread/conversation fetch cursor. A refetch-bound optimization only, not a dedup source of truth. Twist's own read state is never mutated by it.
-- `.state/queue.json` — the durable queue. Source of truth for what's been seen and its outcome. Its `pendingPosts` field lists the opening posts still to be read, saved in the same write as the thread's comments. A version from before that field ignores it and drops it at its next write.
+The `twist-inbox` files are in `.state/` in the plugin's own folder when `OPENCLAW_STATE_DIR` is not set. OpenClaw runs a plugin from a copy it makes anew at each boot, so nothing is kept beside the code there. A relative or blank `OPENCLAW_STATE_DIR` stops the channel's start with an error. A write that fails is logged once at error level, then not again until a write has worked. Rolling forward within a day of a rollback to a version before 0.7.3: move the `twist-inbox` files aside first, or messages that version answered may get a second turn.
+
+- `$OPENCLAW_STATE_DIR/twist-inbox/cursors.json` — per-thread/conversation fetch cursor. A refetch-bound optimization only, not a dedup source of truth. Twist's own read state is never mutated by it.
+- `$OPENCLAW_STATE_DIR/twist-inbox/queue.json` — the durable queue. Source of truth for what's been seen and its outcome. Its `pendingPosts` field lists the opening posts still to be read, saved in the same write as the thread's comments. A version from before that field ignores it and drops it at its next write. A turn that ended with nothing posted stays `processing`, with `endedSilentAt`, for a minute before it is `done`: OpenClaw ends a turn that its own stop cut off the same way, and the next boot then tries that message again.
 - `$OPENCLAW_STATE_DIR/twist-muted.json` — the shared [mute list](#loop-guards). Written by the Spend Guard and the loop breaker, read by the producer and consumer. Safe to edit by hand; a corrupt file mutes nothing.
 - `$OPENCLAW_STATE_DIR/urgent/wakes-YYYY-MM-DD.jsonl` — [Urgent wakes](#loop-guards), shared with Stacksbot's other writers (UTC day). One JSON line per wake, at most 4096 bytes, appended with `O_APPEND` in one write; never rewritten, truncated or deleted by this plugin.
 - `$OPENCLAW_STATE_DIR/urgent/bots.json` — `{ at, ids }`, the looked-up Twist bot ids. This plugin is its only writer (temp file + rename); Stacksbot's watcher reads it.
-- `.state/webhook-trace.jsonl` — webhook latency breadcrumbs, one JSON line per accepted hint (`{t, k, e}`: receive time, container key, and the event's own `posted_ts` when the payload carried one). Pure diagnostics: never read back by the pipeline, rotated at ~1MB (one previous generation kept), and safe to delete at any time. `e` comes from the **unsigned** payload and is used only to split Twist's delivery latency from ours — never as a cursor, freshness input, or dedup key.
+- `$OPENCLAW_STATE_DIR/twist-inbox/webhook-trace.jsonl` — webhook latency breadcrumbs, one JSON line per accepted hint (`{t, k, e}`: receive time, container key, and the event's own `posted_ts` when the payload carried one). Pure diagnostics: never read back by the pipeline, rotated at ~1MB (one previous generation kept), and safe to delete at any time. `e` comes from the **unsigned** payload and is used only to split Twist's delivery latency from ours — never as a cursor, freshness input, or dedup key.
 
 ### Migration
 

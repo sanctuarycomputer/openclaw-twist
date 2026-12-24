@@ -13,11 +13,12 @@ import { dirname } from "node:path";
 let tmpCounter = 0;
 const tmpName = (filePath) => `${filePath}.${process.pid}.${tmpCounter++}.tmp`;
 
-export function createCursorStore(filePath, { log } = {}) {
+export function createCursorStore(filePath, { log, logError } = {}) {
   /** @type {{threads:Record<string,number>, conversations:Record<string,number>}} */
   let data = { threads: {}, conversations: {} };
   let loaded = false;
   let writeChain = Promise.resolve();
+  let writeFailing = false;
 
   /**
    * @param {number} [now] epoch ms, used only to name a quarantined corrupt file.
@@ -75,6 +76,20 @@ export function createCursorStore(filePath, { log } = {}) {
       await rename(tmp, filePath);
     });
     writeChain = p.catch(() => {});
+    // A caller may only note the failure in passing (a sweep that will run again), so it is said here, at error
+    // level: once, then quiet until a write works again.
+    p.then(
+      () => { writeFailing = false; },
+      (err) => {
+        if (writeFailing) return;
+        writeFailing = true;
+        try {
+          logError?.(`cannot save ${filePath}: ${String(err)}. What the bot has read is not kept across a restart until this works (said once).`);
+        } catch {
+          // a logger that throws must not become an unhandled rejection: the caller still gets the write's own error
+        }
+      },
+    );
     return p;
   }
 
