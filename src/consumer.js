@@ -385,7 +385,8 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
     // if a claimed item's runTurn never resolves (e.g. hung upstream call), this hangs
     // forever. tick()'s own claim loop never awaits this.
     async idle() { await Promise.allSettled([...settlePromises]); },
-    // Boot-only: sweeps items stuck in "processing" from a previous process's crash. Must
+    // Boot-only: sweeps items a previous process left "processing": it died mid-turn, or within SILENT_HOLD_MS of
+    // the end of a turn that posted nothing. Must
     // never run while tick()/settle() has turns in flight — it would race the same items'
     // reactions and transitions against the live consumer loop.
     async recoverOrphans() {

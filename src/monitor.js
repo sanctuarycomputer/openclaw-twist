@@ -81,10 +81,10 @@ const WEBHOOK_HINT_DEBOUNCE_MS = 2000;
  *     letting a restart run two turns in one conversation and 2× the global cap.
  *   - `recovery` — recoverOrphans() must run ONCE per process. Re-running it on a restart
  *     would probe items a live turn is mid-way through and requeue them: duplicate turn,
- *     double reply. Genuine orphans come only from a process crash, which by definition
+ *     double reply. Genuine orphans come only from a process that ended, which by definition
  *     drops this Map, so the next process does recover them.
  */
-const QUEUE_STORES = new Map(); // queuePath -> { store, ready, recovery, inFlight, log }
+const QUEUE_STORES = new Map(); // queuePath -> { store, ready, recovery, inFlight, log, logError }
 
 function acquireQueueStore(queuePath, log, logError) {
   let entry = QUEUE_STORES.get(queuePath);
@@ -708,7 +708,7 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
 
   abortSignal?.addEventListener?.("abort", shutdown);
 
-  // Boot-only: items left "processing" by a CRASHED process are probed and either marked
+  // Boot-only: items a previous process left "processing" are probed and either marked
   // done (the reply landed) or requeued. MUST complete before the first tick(), and must
   // run at most once per queue file per process — see QUEUE_STORES above for why an
   // in-process channel restart must NOT re-recover.
