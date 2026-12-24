@@ -25,10 +25,10 @@
     "extensions": ["./index.js"],
     "setupEntry": "./setup-entry.js",
     "install": {
-      "minHostVersion": ">=2026.6.6"
+      "minHostVersion": ">=2026.10.35"
     },
     "compat": {
-      "pluginApi": ">=2026.6.6"
+      "pluginApi": ">=2026.10.35"
     },
     "channel": {
       "id": "twist",
@@ -48,6 +48,6 @@
     }
   },
   "peerDependencies": {
-    "openclaw": ">=2026.6.6"
+    "openclaw": ">=2026.10.35"
   }
 }

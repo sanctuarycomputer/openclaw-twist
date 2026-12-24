@@ -6,7 +6,7 @@ import {
   createChannelIngressResolver,
   defineStableChannelIngressIdentity,
 } from "openclaw/plugin-sdk/channel-ingress-runtime";
-import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "openclaw/plugin-sdk/inbound-envelope";
+import { createChannelInboundEnvelopeBuilderAsync } from "openclaw/plugin-sdk/channel-inbound";
 import { getTwistRuntime } from "./runtime.js";
 import { resolveRequireMention } from "./config.js";
 import { contentMentionsBot, cleanTwistMarkup, stripIncompleteTurnFallback, replyAudience } from "./routing.js";
@@ -120,14 +120,16 @@ export async function handleTwistInbound({ message, account, cfg, runtime, clien
   const commandAuthorized = verdict.commandAuthorized;
   const wasMentioned = Boolean(message.directMention) || contentMentionsBot(rawBody, account.botUserId);
 
-  const { route, buildEnvelope } = resolveInboundRouteEnvelopeBuilderWithRuntime({
+  const route = core.channel.routing.resolveAgentRoute({
     cfg,
     channel: CHANNEL_ID,
     accountId: account.accountId,
     peer: { kind: message.peerKind, id: message.peerId },
-    runtime: core.channel,
-    sessionStore: cfg.session?.store,
   });
+  const sessionStorePath = core.channel.session.resolveStorePath(cfg.session?.store, { agentId: route.agentId });
+  // Prepared once per message: it reads when the session was last active, so the envelope can say how long ago that was.
+  const formatEnvelope = await createChannelInboundEnvelopeBuilderAsync({ cfg, route });
+  const buildEnvelope = (input) => ({ storePath: sessionStorePath, body: formatEnvelope(input) });
 
   // Notify exactly who the triggering post notified — users AND groups. Without this every
   // reply omits `recipients`, and Twist's comments/add default (EVERYONE_IN_THREAD) turns an
