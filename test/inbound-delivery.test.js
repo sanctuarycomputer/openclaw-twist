@@ -140,7 +140,7 @@ test("506: a message with text and a file keeps its text as the body, unchanged"
 test("652: a DM's route, session store and envelope are what the deprecated call built", { skip }, async (t) => {
   const plain = globalThis.builderOf652;
   t.after(() => { globalThis.builderOf652 = plain; });
-  const cfg = { session: { store: "/stores/{agentId}/sessions.json", dmScope: "per-channel-peer" } };
+  const cfg = { session: { store: "/stores/{agentId}/sessions.json", dmScope: "per-channel-peer" }, bindings: [] }; // bindings: openclaw routes by more than `session`
   const route = { agentId: "helper", sessionKey: "agent:helper:twist:direct:dm:77", accountId: "work" };
   const asked = [];
   let prepared = false;

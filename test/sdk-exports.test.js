@@ -62,7 +62,9 @@ test("652: package.json asks for the oldest OpenClaw checked here, in all three 
 });
 
 test("652: the plugin names neither deprecated call, nor the subpath they come from", () => {
-  const files = [...readdirSync(ROOT), ...readdirSync(join(ROOT, "src"), { recursive: true }).map((f) => `src/${f}`)].filter((f) => /\.[cm]?js$/.test(f));
+  // The root and every folder but these, so a new one is read too.
+  const folders = readdirSync(ROOT, { withFileTypes: true }).filter((d) => d.isDirectory() && !/^(?:\..*|node_modules|test|docs)$/.test(d.name));
+  const files = [...readdirSync(ROOT), ...folders.flatMap((d) => readdirSync(join(ROOT, d.name), { recursive: true }).map((f) => `${d.name}/${f}`))].filter((f) => /\.[cm]?js$/.test(f));
   for (const f of ["index.js", "setup-entry.js", "src/inbound.js"]) assert.ok(files.includes(f), f);
   // readSessionUpdatedAt\b: its awaited replacement, readSessionUpdatedAtAsync, is allowed.
   const old = /resolveInboundRouteEnvelopeBuilder|readSessionUpdatedAt\b|plugin-sdk\/inbound-envelope/;
