@@ -76,6 +76,14 @@ export const REPLAY_HORIZON_MS = 24 * 3600 * 1000;
 // message again, and openclaw turns away one it had already claimed or finished.
 export const SILENT_HOLD_MS = 60_000;
 
+/**
+ * openclaw ended the turn and nothing of it reached the person (twist-plugin-691). openclaw remembers the id of every
+ * turn it has ended and refuses that id again, so the next try must go under a new one (`retry` in runTurn's options).
+ * Only this error earns a new id. After any other one openclaw may still hold the turn, and finish it after a boot;
+ * a second id would then get the person two answers.
+ */
+export class NoAnswerError extends Error {}
+
 // Permanent = the message/target is gone; retrying can never help. Generic 400s (bad
 // request) are NOT included — they may be transient (rate-limit-shaped, malformed by a
 // retry-able upstream hiccup, etc.) and should ride the backoff ladder like anything else.
@@ -266,7 +274,26 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
     const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
     log(`turn failed for ${item.id} (attempt ${attempts}), retrying in ${delay}ms: ${String(err)}`);
     emitLine({ source: "twist-inbox-retry", what: "consumer", class: "retry", cause: failureCause(String(err)), alerted: false, attempt: attempts, at: now() }, failureLimiter);
-    await queue.transition(item.id, { state: "queued", nextAttemptAt: now() + delay, lastError: String(err) }, now());
+    // Kept in the row: a boot before the next try must not send the old id again. from/to is when this try ran.
+    const noAnswer = err instanceof NoAnswerError ? { noAnswer: { tries: (item.noAnswer?.tries ?? 0) + 1, from: item.claimedAt, to: now() } } : {};
+    await queue.transition(item.id, { state: "queued", nextAttemptAt: now() + delay, lastError: String(err), ...noAnswer }, now());
+  }
+
+  /**
+   * Did the bot post here while the last try ran, though openclaw gave no answer? The agent can post with a script, and
+   * a post that timed out can still have landed; asking again would answer the person twice. Only that try's own time
+   * counts: a later post answers a later message, and an earlier one an earlier message. Twist dates a post in whole
+   * seconds, so the seconds in which the try began and ended are left out: another message's answer can be in them.
+   */
+  async function lastTryPosted(item) {
+    if (!item.noAnswer) return false;
+    try {
+      const { from, to } = item.noAnswer;
+      return await probe({ ...item, claimedAt: Math.ceil(from / 1000) * 1000 }, { until: Math.floor(to / 1000) * 1000 - 1 });
+    } catch (err) {
+      log(`probe failed for ${item.id}: ${String(err)}`);
+      return false;
+    }
   }
 
   async function settle(item) {
@@ -274,6 +301,13 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
     try {
       try {
         const verdict = await policyVerdict(item);
+        if (!verdict.skip && (await lastTryPosted(item))) {
+          log(`${item.id} (${item.peerId}): the last try had posted, not asking again`);
+          await safeReact(item, "remove", "⏳");
+          await safeReact(item, "add", "✅");
+          await queue.transition(item.id, { state: "done" }, now());
+          return;
+        }
         // The breaker counts turns about to run, so it is asked only once every other policy
         // has said yes. A trip mutes the peer and this item becomes its first `muted` skip.
         if (!verdict.skip && loopBreaker && !(await loopBreaker.admit(item, { kind: verdict.kind }))) verdict.skip = "muted";
@@ -286,7 +320,7 @@ export function createConsumer({ queue, botUserId, now, log, classifyPeer, admis
           return;
         }
         await safeReact(item, "add", "⏳");
-        outcome = await runTurn(item, { commandAuthorized: verdict.commandAuthorized });
+        outcome = await runTurn(item, { commandAuthorized: verdict.commandAuthorized, retry: item.noAnswer?.tries ?? 0 });
       } catch (err) {
         // None of this may throw out of settle(): settle() is fired-and-forgotten by tick(),
         // so an escaping rejection would become an unhandled rejection and (Node >=20) kill

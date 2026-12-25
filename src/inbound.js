@@ -85,7 +85,7 @@ export async function admissionVerdict({ message, account, cfg }) {
 
 /**
  * @param {object} p
- * @param {object} p.message normalized: {messageId,kind,conversationId,threadId,groupId,peerKind,peerId,isGroup,senderId,senderName,text,timestamp,directMention,attachmentCount}
+ * @param {object} p.message normalized: {messageId,kind,conversationId,threadId,groupId,peerKind,peerId,isGroup,senderId,senderName,text,timestamp,directMention,attachmentCount}, and optional turnId: the id openclaw is given in place of messageId when the message is asked again
  * @param {object} p.account resolved Twist account
  * @param {object} p.cfg     live OpenCLAW config
  * @param {object} p.runtime logger-backed runtime
@@ -165,7 +165,7 @@ export async function handleTwistInbound({ message, account, cfg, runtime, clien
     Provider: CHANNEL_ID,
     Surface: CHANNEL_ID,
     WasMentioned: message.isGroup ? wasMentioned : undefined,
-    MessageSid: message.messageId,
+    MessageSid: message.turnId ?? message.messageId, // openclaw refuses an id whose turn it has ended
     Timestamp: message.timestamp,
     OriginatingChannel: CHANNEL_ID,
     OriginatingTo: message.peerId,

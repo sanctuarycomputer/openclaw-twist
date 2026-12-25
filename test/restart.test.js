@@ -28,7 +28,7 @@ async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), "twist-680-"));
   const state = join(dir, "state");
   mkdirSync(state);
-  const dm = [], comments = [], turns = [], writes = [], held = new Set(), silent = new Set();
+  const dm = [], comments = [], turns = [], writes = [], held = new Set(), silent = new Set(), noAnswer = new Map(), refused = new Set();
   let threadRead = -1;
   const push = (rows, id, creator, content, agoS = 0) => rows.push({ id, obj_index: rows.length, creator, creator_name: creator === BOT ? "Bot" : "Ann", content, posted_ts: Math.floor(Date.now() / 1000) - agoS });
   const say = (rows, id, agoS) => push(rows, id, HUMAN, "[Bot](twist-mention://22) hello", agoS);
@@ -36,7 +36,7 @@ async function setup(t) {
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (d) => (raw += d));
-    req.on("end", () => {
+    req.on("end", async () => {
       const u = new URL(req.url, "http://x");
       const q = u.searchParams;
       const body = raw ? JSON.parse(raw) : {};
@@ -44,6 +44,13 @@ async function setup(t) {
       const turn = /^\/turn\/(.*)/.exec(u.pathname)?.[1];
       if (turn) {
         turns.push(turn);
+        // noAnswer: openclaw ends this id's turn with its placeholder, and refuses the id from then on (691).
+        if (noAnswer.has(turn)) {
+          const during = noAnswer.get(turn);
+          noAnswer.set(turn, null);
+          await during?.();
+          return void res.end(during ? "⚠️ Agent couldn't generate a response. Please try again." : "");
+        }
         if (!held.has(turn)) res.end(silent.has(turn) ? "" : `answer to ${turn}`);
         return; // a held turn is still running when the box stops
       }
@@ -58,7 +65,9 @@ async function setup(t) {
         case "conversation_messages/get": return json(after(dm, q));
         case "comments/get": return json(after(comments, q));
         case "threads/mark_read": threadRead = Math.max(threadRead, body.obj_index); return json({});
-        case "conversation_messages/add": push(dm, 9000 + dm.length, BOT, body.content); return json(dm.at(-1));
+        case "conversation_messages/add":
+          if (refused.delete(body.content)) return void res.writeHead(400).end("{}");
+          push(dm, 9000 + dm.length, BOT, body.content); return json(dm.at(-1));
         case "comments/add": push(comments, 9000 + comments.length, BOT, body.content); return json(comments.at(-1));
         default: return json({});
       }
@@ -109,7 +118,7 @@ async function setup(t) {
     return files.map((f) => JSON.parse(readFileSync(join(state, f), "utf8")).items[id]?.state).find(Boolean);
   };
   const botSays = (rows, id, agoS) => push(rows, id, BOT, "a post of the bot's", agoS);
-  return { botSays, signal: (name) => child.kill(name), rowState, threadRead: () => threadRead, state, dm, comments, turns, writes, held, silent, say, boot, stop, read };
+  return { botSays, signal: (name) => child.kill(name), rowState, threadRead: () => threadRead, state, dm, comments, turns, writes, held, silent, noAnswer, refused, push, say, boot, stop, read };
 }
 
 describe("680: a restart", { concurrency: 3, skip }, () => {
@@ -256,5 +265,139 @@ test("680: after a hot reload in the same process, the error line goes to the ne
   s.say(s.dm, 501, 0);
   await until("a poll fails", () => me.out.includes("conv sweep 77 failed"));
   assert.match(me.out, /^error-after-reload .*cannot save .*queue\.json/m);
+});
+});
+
+/** The box stops while `id` waits for its next try, and the wait is over when it boots again. */
+async function bootWhenDue(s, id, change = () => {}) {
+  await until(`${id} waits for its next try`, () => s.read("queue.json")?.items[id]?.nextAttemptAt > 0);
+  await s.stop();
+  const queue = s.read("queue.json");
+  queue.items[id].nextAttemptAt = 0;
+  change(queue.items[id]);
+  writeFileSync(join(s.state, "twist-inbox/queue.json"), JSON.stringify(queue));
+  await s.boot();
+}
+const done = (s, id) => until(`${id} is saved as done`, () => s.read("queue.json").items[id]?.state === "done");
+const answers = (rows) => rows.filter((r) => r.creator === BOT).map((r) => r.content);
+
+describe("691: a try that openclaw ended with no answer", { concurrency: 3, skip }, () => {
+test("691: a DM is asked again under a new id and answered once", async (t) => {
+  const s = await setup(t);
+  s.push(s.dm, 400, BOT, "an old answer", 600);
+  s.noAnswer.set("501", () => {}).set("501-retry-1", () => {});
+  s.say(s.dm, 501, 0);
+  await s.boot();
+  await bootWhenDue(s, "conv-msg:501");
+  await until("the second try ends", () => s.read("queue.json").items["conv-msg:501"].noAnswer?.tries === 2);
+  await bootWhenDue(s, "conv-msg:501");
+  await done(s, "conv-msg:501");
+  assert.deepEqual(s.turns, ["501", "501-retry-1", "501-retry-2"]);
+  assert.deepEqual(answers(s.dm), ["an old answer", "answer to 501-retry-2"]);
+});
+
+test("691: a thread mention is asked again under a new id and answered once", async (t) => {
+  const s = await setup(t);
+  s.noAnswer.set("601", () => {});
+  s.say(s.comments, 601, 0);
+  await s.boot();
+  await bootWhenDue(s, "thread-comment:601");
+  await done(s, "thread-comment:601");
+  assert.deepEqual(answers(s.comments), ["answer to 601-retry-1"]);
+});
+
+test("691: a DM whose answer Twist refused is asked again under a new id", async (t) => {
+  const s = await setup(t);
+  s.refused.add("answer to 501");
+  s.say(s.dm, 501, 0);
+  await s.boot();
+  await bootWhenDue(s, "conv-msg:501");
+  await done(s, "conv-msg:501");
+  assert.deepEqual(s.turns, ["501", "501-retry-1"]);
+  assert.deepEqual(answers(s.dm), ["answer to 501-retry-1"]);
+});
+
+test("691: a second try cut off by a stop goes again under its own id, so openclaw can tell it has it", async (t) => {
+  const s = await setup(t);
+  s.noAnswer.set("501", () => {});
+  s.held.add("501-retry-1");
+  s.say(s.dm, 501, 0);
+  await s.boot();
+  await bootWhenDue(s, "conv-msg:501");
+  await until("the second try runs", () => s.turns.length === 2);
+  s.held.clear();
+  await s.boot();
+  await done(s, "conv-msg:501");
+  assert.deepEqual(s.turns, ["501", "501-retry-1", "501-retry-1"]);
+});
+
+test("691: boot recovery still finds the reply of a try the stop cut off, and does not ask again", async (t) => {
+  const s = await setup(t);
+  s.held.add("501");
+  s.say(s.dm, 501, 0);
+  await s.boot();
+  await until("the turn runs", () => s.turns.length === 1);
+  s.dm.push({ ...s.dm[0], id: 9500, obj_index: 1, creator: BOT, content: "its reply", posted_ts: Math.floor(Date.now() / 1000) });
+  await s.boot();
+  await done(s, "conv-msg:501");
+  assert.deepEqual(s.turns, ["501"]);
+});
+
+for (const [where, id, row] of [["dm", 501, "conv-msg:501"], ["comments", 601, "thread-comment:601"]]) {
+  test(`691: a try in which the agent posted by itself is not asked again (${where})`, async (t) => {
+    const s = await setup(t);
+    // A real turn takes seconds. Twist's times are whole ones, so the post gets a whole second between the turn's ends.
+    s.noAnswer.set(String(id), async () => {
+      await sleep(1100);
+      s.push(s[where], 9500, BOT, "posted by a script");
+      await sleep(1100);
+    });
+    s.say(s[where], id, 0);
+    await s.boot();
+    await bootWhenDue(s, row);
+    await done(s, row);
+    assert.deepEqual(s.turns, [String(id)]);
+    assert.deepEqual(answers(s[where]), ["posted by a script"]);
+  });
+}
+
+test("691: the answer to the message before does not stand for this one", async (t) => {
+  const s = await setup(t);
+  s.noAnswer.set("502", () => sleep(2100)); // a window of at least one whole second
+  s.say(s.dm, 501, 0);
+  s.say(s.dm, 502, 0);
+  await s.boot();
+  await bootWhenDue(s, "conv-msg:502");
+  await done(s, "conv-msg:502");
+  assert.deepEqual(answers(s.dm), ["answer to 501", "answer to 502-retry-1"]);
+});
+
+test("691: posts dated in the seconds in which the try began and ended do not stand for its answer", async (t) => {
+  const s = await setup(t);
+  s.noAnswer.set("501", () => {});
+  s.say(s.dm, 501, 60);
+  await s.boot();
+  await bootWhenDue(s, "conv-msg:501", (row) => {
+    const end = Math.floor(Date.now() / 1000) - 10;
+    row.noAnswer = { ...row.noAnswer, from: (end - 5) * 1000 + 300, to: end * 1000 + 700 };
+    s.dm.push({ ...s.dm[0], id: 9500, obj_index: 1, creator: BOT, content: "before", posted_ts: end - 5 });
+    s.dm.push({ ...s.dm[0], id: 9501, obj_index: 2, creator: BOT, content: "after", posted_ts: end });
+  });
+  await done(s, "conv-msg:501");
+  assert.deepEqual(answers(s.dm), ["before", "after", "answer to 501-retry-1"]);
+});
+
+test("691: an answer to a later message does not stand for this one", async (t) => {
+  const s = await setup(t);
+  s.noAnswer.set("501", () => {});
+  s.say(s.dm, 501, 0);
+  await s.boot();
+  await until("the first try ends", () => s.read("queue.json")?.items["conv-msg:501"]?.noAnswer);
+  await sleep(2100); // well past the seconds in which the try ran
+  s.say(s.dm, 502, 0);
+  await done(s, "conv-msg:502");
+  await bootWhenDue(s, "conv-msg:501");
+  await done(s, "conv-msg:501");
+  assert.deepEqual(answers(s.dm), ["answer to 502", "answer to 501-retry-1"]);
 });
 });
