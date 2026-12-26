@@ -199,6 +199,10 @@ export function fastAckDecision(item, { botUserId, nowMs, replayHorizonMs }) {
   return item.kind === "conv" ? "peer-kind" : "none"; // threads are mention-only
 }
 
+/** openclaw 2026.12.17's words for a turn with no answer, and the note it adds when a tool may have acted. */
+const NO_ANSWER_NOTICE = "No answer was returned. Ask again if you still need one.";
+const SIDE_EFFECTS_NOTE = "Note: some tool actions may have already been executed — please verify before retrying.";
+
 /**
  * One LINE of openclaw's `incomplete_turn` fallback — the placeholder it substitutes when an
  * attempt produced no usable assistant turn (empty response, reasoning-only, length-terminal,
@@ -223,9 +227,15 @@ export function fastAckDecision(item, { botUserId, nowMs, replayHorizonMs }) {
  * transient platform flake silently costs a real message. The apostrophe class is a
  * belt-and-braces widening of openclaw's own regex, in case the host's copy is ever
  * typographic.
+ *
+ * openclaw 2026.12.17 says NO_ANSWER_NOTICE instead, from the same places, with or without the
+ * note. It is a plain sentence with no emoji, so only the whole line counts, as in openclaw's own
+ * check (`isHostMissingReplyNoticeText`, dist/reply-completion-*.mjs): an answer that starts
+ * with "No answer was returned" is a real one.
  */
 export function isIncompleteTurnFallback(line) {
-  return /^⚠️?\s*Agent couldn['’]t generate a response/i.test(String(line ?? "").trim());
+  const text = String(line ?? "").trim();
+  return /^⚠️?\s*Agent couldn['’]t generate a response/i.test(text) || text === NO_ANSWER_NOTICE || text === `${NO_ANSWER_NOTICE} ${SIDE_EFFECTS_NOTE}`;
 }
 
 /**
