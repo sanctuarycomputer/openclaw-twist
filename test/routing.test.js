@@ -188,6 +188,12 @@ test("693: an answer that only uses those words is still posted, whole", () => {
     NOTICE_1217.replace(". ", ".  "),
     NOTICE_1217_SIDE_EFFECTS.replace(" Note:", " I looked again. Note:"),
     NOTICE_1217_SIDE_EFFECTS.slice(NOTICE_1217.length + 1), // the note alone
+    NOTICE_1217_SIDE_EFFECTS.toLowerCase(),
+    NOTICE_1217_SIDE_EFFECTS.replace(" Note:", "  Note:"),
+    NOTICE_1217_SIDE_EFFECTS.slice(0, -1),
+    NOTICE_1217_SIDE_EFFECTS.replace("—", "-"),
+    `**${NOTICE_1217}**`,
+    `**${NOTICE_1217_SIDE_EFFECTS}**`,
   ]) {
     assert.equal(isIncompleteTurnFallback(real), false, real);
     assert.deepEqual(stripIncompleteTurnFallback(real), { body: real, hadFallback: false });
