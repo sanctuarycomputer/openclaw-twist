@@ -84,6 +84,18 @@ test("the dispatchReply delivery sets observeMessageSent: true", { skip }, async
   assert.equal(captured.delivery.observeMessageSent, true);
 });
 
+for (const [version, text] of [
+  ["2026.10.35", "⚠️ Agent couldn't generate a response. Please try again."],
+  ["2026.10.35, after a tool", "⚠️ Agent couldn't generate a response. Note: some tool actions may have already been executed — please verify before retrying."],
+  ["2026.12.17", "No answer was returned. Ask again if you still need one."],
+  ["2026.12.17, after a tool", "No answer was returned. Ask again if you still need one. Note: some tool actions may have already been executed — please verify before retrying."],
+])
+  test(`693: openclaw ${version}'s no-answer text is not posted, and is heard as no answer`, { skip }, async () => {
+    const { captured, posts, deliveries } = await runDm();
+    await captured.delivery.deliver({ text, isError: true });
+    assert.deepEqual([posts, deliveries], [[], [{ suppressed: "incomplete-turn" }]]);
+  });
+
 test("the delivery object gains only observeMessageSent", { skip }, async () => {
   // No onDelivered, preparePayload, durable or provider-send variant: those would change delivery.
   const { captured } = await runDm();

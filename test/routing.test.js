@@ -164,6 +164,50 @@ test("isIncompleteTurnFallback matches openclaw's placeholder line in every emit
   assert.equal(isIncompleteTurnFallback("⚠️ Agent couldn’t generate a response."), true);                  // typographic apostrophe
 });
 
+// 693: recorded from openclaw 2026.12.17 (MISSING_REPLY_NOTICE_TEXT and MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT).
+const NOTICE_1217 = "No answer was returned. Ask again if you still need one.";
+const NOTICE_1217_SIDE_EFFECTS = `${NOTICE_1217} Note: some tool actions may have already been executed — please verify before retrying.`;
+
+test("693: openclaw 2026.12.17's no-answer text is a placeholder, with and without its note", () => {
+  assert.equal(isIncompleteTurnFallback(NOTICE_1217), true);
+  assert.equal(isIncompleteTurnFallback(NOTICE_1217_SIDE_EFFECTS), true);
+  assert.equal(isIncompleteTurnFallback(`  ${NOTICE_1217}\r`), true);
+});
+
+test("693: an answer that only uses those words is still posted, whole", () => {
+  for (const real of [
+    "No answer was returned.",
+    "No answer was returned. The API timed out twice.",
+    `${NOTICE_1217} I can also look it up.`,
+    `${NOTICE_1217_SIDE_EFFECTS} I checked: none were.`,
+    `openclaw said: ${NOTICE_1217}`,
+    `> ${NOTICE_1217}`,
+    NOTICE_1217.toLowerCase(),
+    NOTICE_1217.slice(0, -1),
+    NOTICE_1217.replaceAll(".", "!"),
+    NOTICE_1217.replace(". ", ".  "),
+    NOTICE_1217_SIDE_EFFECTS.replace(" Note:", " I looked again. Note:"),
+    NOTICE_1217_SIDE_EFFECTS.slice(NOTICE_1217.length + 1), // the note alone
+    NOTICE_1217_SIDE_EFFECTS.toLowerCase(),
+    NOTICE_1217_SIDE_EFFECTS.replace(" Note:", "  Note:"),
+    NOTICE_1217_SIDE_EFFECTS.slice(0, -1),
+    NOTICE_1217_SIDE_EFFECTS.replace("—", "-"),
+    `**${NOTICE_1217}**`,
+    `**${NOTICE_1217_SIDE_EFFECTS}**`,
+  ]) {
+    assert.equal(isIncompleteTurnFallback(real), false, real);
+    assert.deepEqual(stripIncompleteTurnFallback(real), { body: real, hadFallback: false });
+  }
+});
+
+test("693: 2026.12.17's notice after real tool output is dropped and the output kept", () => {
+  const output = "Found 3 open tasks:\n\n- Ship the queue\n- Fix the cursor";
+  for (const notice of [NOTICE_1217, NOTICE_1217_SIDE_EFFECTS]) {
+    assert.deepEqual(stripIncompleteTurnFallback(`${output}\n\n${notice}`), { body: output, hadFallback: true });
+    assert.deepEqual(stripIncompleteTurnFallback(notice), { body: "", hadFallback: true });
+  }
+});
+
 test("isIncompleteTurnFallback leaves real replies alone", () => {
   assert.equal(isIncompleteTurnFallback("Sure — the Q3 number is 41%."), false);
   assert.equal(isIncompleteTurnFallback("⚠️ I couldn't find that thread — can you link it?"), false);
