@@ -191,3 +191,11 @@ test("652: when openclaw can't read the session store the handler rejects, so th
   await assert.rejects(runDm({}, { channel: { inbound: { dispatchReply: () => { dispatched = true; } } } }), /session store unreadable/);
   assert.equal(dispatched, false);
 });
+
+test("691: a message asked again goes under its new id, and its text still names Twist's own", { skip }, async () => {
+  const { captured } = await runDm({ text: "", attachmentCount: 1, messageId: "501", turnId: "501-retry-1" });
+  assert.equal(captured.ctxPayload.MessageSid, "501-retry-1");
+  assert.match(captured.ctxPayload.RawBody, /message 501\)/);
+  const first = await runDm({ messageId: "501" });
+  assert.equal(first.captured.ctxPayload.MessageSid, "501");
+});

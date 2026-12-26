@@ -28,7 +28,7 @@ import { createProducer } from "./producer.js";
 import { createBotSenders } from "./bot-senders.js";
 import { createMuteList, muteFilePath } from "./mutes.js";
 import { createCriticalNotifier, createLoopBreaker } from "./loop-breaker.js";
-import { createConsumer, REPLAY_HORIZON_MS } from "./consumer.js";
+import { createConsumer, NoAnswerError, REPLAY_HORIZON_MS } from "./consumer.js";
 import { createOpsAlert } from "./ops-alert.js";
 import {
   MIN_WEBHOOK_TOKEN_LENGTH,
@@ -258,8 +258,9 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
       cfg: core.config.current() ?? cfg,
     });
 
-  const runTurn = async (item, { commandAuthorized }) => {
+  const runTurn = async (item, { commandAuthorized, retry: retryNo = 0 }) => {
     const message = await toNormalizedMessage(item, { withContext: true });
+    if (retryNo) message.turnId = `${message.messageId}-retry-${retryNo}`; // see NoAnswerError
     log(`dispatching ${message.kind} ${message.peerId} from ${message.senderName}`);
     // A turn whose ONLY output was openclaw's incomplete_turn placeholder produced no
     // answer. Delivery already dropped the placeholder (see handleTwistInbound), so the
@@ -280,20 +281,20 @@ export async function monitorTwistProvider({ accountId, config, runtime, abortSi
       onDelivery: (outcome) => deliveries.push(outcome),
     });
     const { delivered, retry } = turnDeliveryVerdict(deliveries);
-    if (retry === "incomplete-turn") throw new Error("incomplete-turn fallback suppressed — retrying");
-    if (retry === "delivery-failed") throw new Error("reply delivery to Twist failed — retrying");
+    if (retry === "incomplete-turn") throw new NoAnswerError("incomplete-turn fallback suppressed — retrying");
+    if (retry === "delivery-failed") throw new NoAnswerError("reply delivery to Twist failed — retrying");
     return { delivered }; // false: silent by choice, or cut off by a stop (SILENT_HOLD_MS in consumer.js)
   };
 
   // Boot recovery: did the bot already answer this item before the crash? True when a
-  // post of ours landed at/after the claim. Twist timestamps are seconds.
-  const probe = async (item) => {
+  // post of ours landed at/after the claim (and not after `until`, in ms). Twist timestamps are seconds.
+  const probe = async (item, { until = Infinity } = {}) => {
     const since = Math.floor((item.claimedAt ?? 0) / 1000);
     const posts =
       (item.kind === "conv"
         ? await client.getConversationMessages(item.conversationId, { limit: ITEM_FETCH_LIMIT, signal: abortSignal })
         : await client.getThreadComments(item.threadId, { limit: ITEM_FETCH_LIMIT, signal: abortSignal })) ?? [];
-    return posts.some((p) => String(p.creator) === String(botUserId) && (p.posted_ts ?? 0) >= since);
+    return posts.some((p) => String(p.creator) === String(botUserId) && (p.posted_ts ?? 0) >= since && (p.posted_ts ?? 0) * 1000 <= until);
   };
 
   // Twist's reactions API addresses a conversation MESSAGE, a thread COMMENT, or a

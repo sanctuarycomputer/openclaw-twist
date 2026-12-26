@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createQueueStore } from "../src/queue.js";
-import { createConsumer, BACKOFF_MS, MAX_ATTEMPTS, MAX_GLOBAL_TURNS, HIGH_WATER, HUNG_TURN_ALERT_MS, REPLAY_HORIZON_MS, SILENT_HOLD_MS, isPermanentError, syncSkipReason } from "../src/consumer.js";
+import { createConsumer, BACKOFF_MS, MAX_ATTEMPTS, MAX_GLOBAL_TURNS, HIGH_WATER, HUNG_TURN_ALERT_MS, REPLAY_HORIZON_MS, SILENT_HOLD_MS, NoAnswerError, isPermanentError, syncSkipReason } from "../src/consumer.js";
 import { storageAlertText, isRepeatIncident, incidentKey, ALERT_HEADER, backlogAlertText, hungTurnAlertText } from "../src/consumer.js";
 
 // twist-plugin-399: every temp folder this file makes is removed after its tests, pass or fail.
@@ -842,4 +842,78 @@ test("506: mutes, sender checks and the loop breaker apply to a file-only messag
   assert.deepEqual(asked.sort(), ["conv-msg:1", "conv-msg:2"]);
   assert.deepEqual(lb.calls.turns, ["conv-msg:1"]);
   assert.equal(lb.queue.get("conv-msg:2").reason, "muted");
+});
+
+test("691: each try after one with no answer gets a new number, kept in the row; the last one ends in the failure note", async () => {
+  const clock = { t: T0 };
+  const retries = [];
+  const { queue, consumer, calls } = await harness({
+    clock, items: [baseItem("conv-msg:500")],
+    runTurn: async (_item, { retry }) => { retries.push(retry); throw new NoAnswerError("incomplete-turn fallback suppressed — retrying"); },
+  });
+  for (let i = 0; i < MAX_ATTEMPTS; i++) {
+    await consumer.tick();
+    await consumer.idle();
+    clock.t += BACKOFF_MS[Math.min(i, BACKOFF_MS.length - 1)];
+  }
+  assert.deepEqual(retries, [0, 1, 2, 3, 4, 5]);
+  assert.equal(queue.get("conv-msg:500").state, "failed");
+  assert.equal(calls.replies.length, 1);
+  assert.ok(!calls.reacts.some(([, verb, emoji]) => verb === "add" && emoji === "✅"));
+});
+
+test("691: a try that failed any other way keeps its id: openclaw may still finish that turn itself", async () => {
+  const clock = { t: T0 };
+  const retries = [];
+  const errors = [new Error("GatewayDrainingError"), new NoAnswerError("no answer"), new Error("GatewayDrainingError")];
+  const { consumer } = await harness({
+    clock, items: [baseItem("conv-msg:500")],
+    runTurn: async (_item, { retry }) => { retries.push(retry); const err = errors.shift(); if (err) throw err; },
+  });
+  for (let i = 0; i < 4; i++) {
+    await consumer.tick();
+    await consumer.idle();
+    clock.t += BACKOFF_MS[i];
+  }
+  assert.deepEqual(retries, [0, 0, 1, 1]);
+});
+
+test("691: the check for a post of the last try covers that try's time only, and one that fails does not stop the retry", async () => {
+  const clock = { t: T0 + 300 }; // Twist can date the answer before this one T0, the second this try begins in
+  const probes = [];
+  let turns = 0;
+  const { queue, consumer } = await harness({
+    clock, items: [baseItem("conv-msg:500")],
+    probe: async (item, { until }) => { probes.push([item.claimedAt, until]); throw new Error("Twist is down"); },
+    runTurn: async (item) => { turns++; clock.t += 5000; if (!item.noAnswer) throw new NoAnswerError("no answer"); },
+  });
+  await consumer.tick();
+  await consumer.idle();
+  clock.t += BACKOFF_MS[0];
+  await consumer.tick();
+  await consumer.idle();
+  assert.deepEqual(probes, [[T0 + 1000, T0 + 4999]]);
+  assert.equal(turns, 2);
+  assert.equal(queue.get("conv-msg:500").state, "done");
+});
+
+test("691: a message whose last try had posted is done with the ✅ and no other turn; one now denied is skipped, not done", async () => {
+  for (const [admit, state, last] of [[true, "done", ["conv-msg:500", "add", "✅"]], [false, "skipped", ["conv-msg:500", "remove", "⏳"]]]) {
+    const clock = { t: T0 };
+    let turns = 0;
+    const { queue, consumer, calls } = await harness({
+      clock, items: [baseItem("conv-msg:500")], probe: async () => true,
+      admission: async () => ({ admit: admit || turns === 0, admission: "dispatch", commandAuthorized: false }),
+      runTurn: async () => { turns++; throw new NoAnswerError("no answer"); },
+    });
+    await consumer.tick();
+    await consumer.idle();
+    clock.t += BACKOFF_MS[0];
+    await consumer.tick();
+    await consumer.idle();
+    assert.equal(turns, 1);
+    assert.equal(queue.get("conv-msg:500").state, state);
+    assert.ok(calls.reacts.some((r) => r.join() === "conv-msg:500,remove,⏳"));
+    assert.deepEqual(calls.reacts.at(-1), last);
+  }
 });
