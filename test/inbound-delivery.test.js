@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import module from "node:module";
+import { routingPeer } from "../src/routing.js";
 
 const canHook = typeof module.registerHooks === "function";
 const skip = canHook ? false : "needs node:module registerHooks (Node >=22.15)";
@@ -52,7 +53,7 @@ if (canHook) {
   runtimeStore = await import("../src/runtime.js");
 }
 
-// One admitted DM through handleTwistInbound; returns what dispatchReply received, what was
+// One admitted message, a DM unless `over` says otherwise, through handleTwistInbound; returns what dispatchReply received, what was
 // posted to Twist, and what onDelivery heard.
 async function runDm(over = {}, { cfg = { session: {} }, channel = {}, accountId = "default" } = {}) {
   let captured;
@@ -211,3 +212,18 @@ test("691: a message asked again goes under its new id, and its text still names
   const first = await runDm({ messageId: "501" });
   assert.equal(first.captured.ctxPayload.MessageSid, "501");
 });
+
+// openclaw keeps a session per peer, so a group asked for as a DM would land in the wrong one. Twist's two shared
+// places, a group conversation and a thread, are both openclaw's kind "group"; the id tells them apart.
+for (const [name, ids, id] of [
+  ["group", { kind: "groupdm", conversationId: 88 }, "conv:88"],
+  ["thread", { kind: "thread", conversationId: undefined, threadId: 99, groupId: 5 }, "thread:99"],
+])
+  test(`701: a ${name} message asks for the route of kind "group"`, { skip }, async () => {
+    const asked = [];
+    const { captured } = await runDm({ ...ids, ...routingPeer(ids) }, {
+      channel: { routing: { resolveAgentRoute: (p) => { asked.push(p.peer); return routing.resolveAgentRoute(); } } },
+    });
+    assert.ok(captured, "the message was dispatched");
+    assert.deepEqual(asked, [{ kind: "group", id }]);
+  });
