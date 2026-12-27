@@ -61,14 +61,37 @@ test("652: package.json asks for the oldest OpenClaw checked here, in all three 
   assert.deepEqual([openclaw.install.minHostVersion, openclaw.compat.pluginApi, peerDependencies.openclaw], [oldest, oldest, oldest]);
 });
 
-test("652: the plugin names neither deprecated call, nor the subpath they come from", () => {
+/** The plugin's own source files under `root`, and those of them that name a call openclaw is removing. */
+function scanDeprecated(root) {
   // The root and every folder but these, so a new one is read too.
-  const folders = readdirSync(ROOT, { withFileTypes: true }).filter((d) => d.isDirectory() && !/^(?:\..*|node_modules|test|docs)$/.test(d.name));
-  const files = [...readdirSync(ROOT), ...folders.flatMap((d) => readdirSync(join(ROOT, d.name), { recursive: true }).map((f) => `${d.name}/${f}`))].filter((f) => /\.[cm]?js$/.test(f));
+  const folders = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory() && !/^(?:\..*|node_modules|test|docs)$/.test(d.name));
+  const files = [...readdirSync(root), ...folders.flatMap((d) => readdirSync(join(root, d.name), { recursive: true }).map((f) => `${d.name}/${f}`))].filter((f) => /\.[cm]?js$/.test(f));
+  // \b: the awaited replacements, readSessionUpdatedAtAsync and createChannelInboundEnvelopeBuilderAsync, are allowed.
+  const old = /resolveInboundRouteEnvelopeBuilder|readSessionUpdatedAt\b|plugin-sdk\/inbound-envelope|createChannelInboundEnvelopeBuilder\b|resolveChannelInboundRouteEnvelope/;
+  return { files, named: files.filter((f) => old.test(readFileSync(join(root, f), "utf8"))).sort() };
+}
+
+test("652: the plugin names no deprecated inbound call, nor the subpath the first two come from", () => {
+  const { files, named } = scanDeprecated(ROOT);
   for (const f of ["index.js", "setup-entry.js", "src/inbound.js"]) assert.ok(files.includes(f), f);
-  // readSessionUpdatedAt\b: its awaited replacement, readSessionUpdatedAtAsync, is allowed.
-  const old = /resolveInboundRouteEnvelopeBuilder|readSessionUpdatedAt\b|plugin-sdk\/inbound-envelope/;
-  assert.deepEqual(files.filter((f) => old.test(readFileSync(join(ROOT, f), "utf8"))), []);
+  assert.deepEqual(named, []);
+});
+
+test("701: the scan reports a file for each deprecated name, and none for the awaited replacements", () => {
+  const dir = mkdtempSync(join(tmpdir(), "twist-701-scan-"));
+  try {
+    mkdirSync(join(dir, "src"));
+    const write = (f, name, from = "channel-inbound") => writeFileSync(join(dir, f), `import { ${name} } from "openclaw/plugin-sdk/${from}";\n`);
+    write("src/builder.js", "createChannelInboundEnvelopeBuilder");
+    write("src/envelope.js", "resolveChannelInboundRouteEnvelope");
+    write("src/runtime.js", "resolveInboundRouteEnvelopeBuilderWithRuntime");
+    write("src/session.js", "readSessionUpdatedAt", "session-store-runtime");
+    write("src/subpath.js", "anything", "inbound-envelope");
+    write("src/awaited.js", "createChannelInboundEnvelopeBuilderAsync, readSessionUpdatedAtAsync");
+    assert.deepEqual(scanDeprecated(dir).named, ["src/builder.js", "src/envelope.js", "src/runtime.js", "src/session.js", "src/subpath.js"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 for (const version of VERSIONS)

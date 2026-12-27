@@ -197,6 +197,17 @@ test("557: the resolved account's enabled follows channels.twist.enabled", { ski
   assert.equal(config.resolveTwistAccount(off).configured, true, "a channel turned off keeps its configured state");
 });
 
+test("701: another channel's enabled does not turn Twist on or off", { skip }, () => {
+  for (const comms of [false, true])
+    for (const [own, on] of [[{ enabled: true }, true], [{ enabled: false }, false], [{}, true]]) {
+      const cfg = { channels: { "todoist-comms": { enabled: comms }, twist: { ...CFG.channels.twist, ...own } } };
+      const account = config.resolveTwistAccount(cfg);
+      const name = `Comms ${comms}, Twist ${own.enabled ?? "not set"}`;
+      assert.equal(account.enabled, on, `account: ${name}`);
+      assert.equal(channel.twistPlugin.base.config.isEnabled(account, cfg), on, `isEnabled: ${name}`); // openclaw passes both
+    }
+});
+
 test("557: the plugin's config.isEnabled answers from the account", { skip }, () => {
   const { isEnabled } = channel.twistPlugin.base.config;
   assert.equal(typeof isEnabled, "function", "the plugin defines config.isEnabled");
