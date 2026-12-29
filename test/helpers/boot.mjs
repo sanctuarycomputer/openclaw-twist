@@ -1,6 +1,7 @@
 // One boot of the plugin for restart.test.js: `node boot.mjs <plugin copy>`. The real channel.js, monitor, stores,
 // producer and consumer of that copy run; openclaw is stubbed, and Twist is the test's fake at $FAKE_TWIST.
 // Each turn openclaw would run is posted there as `turn/<message id>`; the fake's answer says what the turn does.
+import { cpSync } from "node:fs";
 import module from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -43,24 +44,47 @@ module.registerHooks({
   load: (url, ctx, next) => (url.startsWith("stub:") ? { format: "module", source: STUBS[url.slice(5)], shortCircuit: true } : next(url, ctx)),
 });
 
-const src = (f) => import(pathToFileURL(join(COPY, "src", f)).href);
-const { setTwistRuntime } = await src("runtime.js");
-const { twistPlugin } = await src("channel.js");
-setTwistRuntime({
+/** As openclaw 2026.10.35 does it: it remembers each message id for the life of the process, and refuses one it
+ *  remembers with no word. A restart inside the process (`cutOff`) ends every turn with nothing. It forgets the id of a
+ *  turn so ended only if the plugin asked to hear of its claim (`turnAdoptionLifecycle`) and there was none yet. */
+const remembered = new Set();
+let cutOff = new AbortController();
+async function dispatchReply({ ctxPayload, delivery, turnAdoptionLifecycle: lifecycle }) {
+  const id = ctxPayload.MessageSid;
+  if (remembered.has(id)) return void console.log(`info openclaw refuses ${id}: duplicate`);
+  remembered.add(id);
+  const { signal } = cutOff;
+  const ask = (what) => realFetch(`${FAKE_TWIST}/${what}/${id}`, { method: "POST", signal }).then((res) => res.text());
+  let claimed = false;
+  let text;
+  try {
+    await ask("claim");
+    claimed = true;
+    await lifecycle?.onAdopted();
+    text = await ask("turn");
+  } catch (err) {
+    if (!signal.aborted) throw err;
+    if (lifecycle && !claimed) remembered.delete(id);
+    return;
+  }
+  await delivery.deliver({ text });
+}
+const runtime = {
   logging: { getChildLogger: () => ({}) },
   config: { current: () => null },
   channel: {
     routing: { resolveAgentRoute: () => ({ agentId: "main", sessionKey: "s", accountId: "default" }) },
     session: { resolveStorePath: () => "/nonexistent", recordInboundSession: () => {} },
     reply: { finalizeInboundContext: (c) => c, dispatchReplyWithBufferedBlockDispatcher: () => {} },
-    inbound: {
-      dispatchReply: async ({ ctxPayload, delivery }) => {
-        const res = await realFetch(`${FAKE_TWIST}/turn/${ctxPayload.MessageSid}`, { method: "POST" });
-        await delivery.deliver({ text: await res.text() });
-      },
-    },
+    inbound: { dispatchReply },
   },
-});
+};
+async function load(copy) {
+  const src = (f) => import(pathToFileURL(join(copy, "src", f)).href);
+  (await src("runtime.js")).setTwistRuntime(runtime);
+  return (await src("channel.js")).twistPlugin;
+}
+let twistPlugin = await load(COPY);
 const line = (level) => (m) => console.log(`${level} ${m}`);
 /** One start of the channel; `tag` marks its error lines. */
 function start(tag) {
@@ -80,4 +104,18 @@ process.on("SIGUSR2", () => {
   running.abort();
   running = start("error-after-reload");
   console.log("info reloaded");
+});
+// openclaw's own restart inside the process: it cuts its turns off, stops the channel, and loads the plugin again from
+// a new copy.
+let restarts = 0;
+process.on("SIGHUP", async () => {
+  cutOff.abort();
+  cutOff = new AbortController();
+  await new Promise((r) => setTimeout(r, 300)); // the channel's stop comes 0.2 to 0.4 s after the cut
+  running.abort();
+  const copy = `${COPY}-${++restarts}`;
+  cpSync(COPY, copy, { recursive: true });
+  twistPlugin = await load(copy);
+  running = start("error");
+  console.log("info restarted");
 });

@@ -28,7 +28,7 @@ async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), "twist-680-"));
   const state = join(dir, "state");
   mkdirSync(state);
-  const dm = [], comments = [], turns = [], writes = [], held = new Set(), silent = new Set(), noAnswer = new Map(), refused = new Set();
+  const dm = [], comments = [], turns = [], writes = [], held = new Set(), silent = new Set(), noAnswer = new Map(), refused = new Set(), claims = [], unclaimed = new Set();
   let threadRead = -1;
   const push = (rows, id, creator, content, agoS = 0) => rows.push({ id, obj_index: rows.length, creator, creator_name: creator === BOT ? "Bot" : "Ann", content, posted_ts: Math.floor(Date.now() / 1000) - agoS });
   const say = (rows, id, agoS) => push(rows, id, HUMAN, "[Bot](twist-mention://22) hello", agoS);
@@ -41,6 +41,12 @@ async function setup(t) {
       const q = u.searchParams;
       const body = raw ? JSON.parse(raw) : {};
       const json = (o) => res.end(JSON.stringify(o));
+      const claim = /^\/claim\/(.*)/.exec(u.pathname)?.[1];
+      if (claim) {
+        claims.push(claim);
+        if (!unclaimed.has(claim)) res.end();
+        return; // openclaw has the message, and has not claimed it
+      }
       const turn = /^\/turn\/(.*)/.exec(u.pathname)?.[1];
       if (turn) {
         turns.push(turn);
@@ -118,7 +124,7 @@ async function setup(t) {
     return files.map((f) => JSON.parse(readFileSync(join(state, f), "utf8")).items[id]?.state).find(Boolean);
   };
   const botSays = (rows, id, agoS) => push(rows, id, BOT, "a post of the bot's", agoS);
-  return { botSays, signal: (name) => child.kill(name), rowState, threadRead: () => threadRead, state, dm, comments, turns, writes, held, silent, noAnswer, refused, push, say, boot, stop, read };
+  return { botSays, signal: (name) => child.kill(name), rowState, threadRead: () => threadRead, state, dm, comments, turns, writes, claims, unclaimed, held, silent, noAnswer, refused, push, say, boot, stop, read };
 }
 
 describe("680: a restart", { concurrency: 3, skip }, () => {
@@ -399,5 +405,22 @@ test("691: an answer to a later message does not stand for this one", async (t) 
   await bootWhenDue(s, "conv-msg:501");
   await done(s, "conv-msg:501");
   assert.deepEqual(answers(s.dm), ["answer to 502", "answer to 501-retry-1"]);
+});
+});
+
+describe("710: openclaw restarts inside its process", { concurrency: 3, skip }, () => {
+test("710: a DM it had accepted but not claimed is answered once", async (t) => {
+  const s = await setup(t);
+  const me = await s.boot();
+  s.unclaimed.add("501");
+  s.say(s.dm, 501, 0);
+  await until("openclaw has 501", () => s.claims.includes("501"));
+  s.signal("SIGHUP");
+  s.unclaimed.clear();
+  await until("the plugin starts again", () => me.out.includes("info restarted"));
+  await until("501 is answered after the restart", () => s.writes.some((w) => w.includes("answer to 501")));
+  await done(s, "conv-msg:501");
+  await sleep(500);
+  assert.deepEqual(answers(s.dm), ["answer to 501"]);
 });
 });
